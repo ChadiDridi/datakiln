@@ -13,6 +13,7 @@ pub mod auth;
 mod crypto;
 pub mod db;
 mod error;
+mod pg;
 mod runner;
 mod studio;
 
@@ -39,6 +40,8 @@ pub struct ServerConfig {
     pub max_concurrent_runs: usize,
     /// How often the scheduler and the queue are checked.
     pub tick: std::time::Duration,
+    /// Also serve the PostgreSQL wire protocol (read-only SQL for BI tools) here.
+    pub pg_bind: Option<SocketAddr>,
 }
 
 impl ServerConfig {
@@ -51,6 +54,7 @@ impl ServerConfig {
             engine: EngineOptions::default(),
             max_concurrent_runs: 2,
             tick: std::time::Duration::from_secs(1),
+            pg_bind: None,
         }
     }
 }
@@ -183,6 +187,17 @@ pub async fn serve(config: ServerConfig) -> Result<(), Box<dyn std::error::Error
     let bind = config.bind;
     let state = AppState::open(config).map_err(|e| e.message)?;
     runner::start(state.clone());
+    if let Some(pg) = state.config.pg_bind {
+        if !pg.ip().is_loopback() {
+            eprintln!("warning: the postgres endpoint on {pg} receives passwords in clear; put TLS in front of it");
+        }
+        let st = state.clone();
+        tokio::spawn(async move {
+            if let Err(e) = pg::serve(st, pg).await {
+                eprintln!("postgres endpoint stopped: {e}");
+            }
+        });
+    }
     let listener = tokio::net::TcpListener::bind(bind).await?;
     eprintln!("datakiln server listening on http://{bind}");
     if !bind.ip().is_loopback() {
@@ -190,6 +205,11 @@ pub async fn serve(config: ServerConfig) -> Result<(), Box<dyn std::error::Error
     }
     axum::serve(listener, router(state)).await?;
     Ok(())
+}
+
+/// Serves the PostgreSQL wire endpoint (for tests; `serve` starts it from the config).
+pub async fn serve_postgres(state: AppState, addr: SocketAddr) -> std::io::Result<()> {
+    pg::serve(state, addr).await
 }
 
 /// Starts the run executor and the scheduler (for tests that drive the router directly).

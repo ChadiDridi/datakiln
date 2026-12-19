@@ -101,13 +101,19 @@ when the server sends compiled pipelines to workers.
       (tested with `..`, absolute paths and symbolic links), read-only SQL (tested: DDL,
       DML, COPY, SET, file URLs refused), `${env.}` refused in server connections
 - [ ] LDAP / OIDC sign-in, login rate limiting, cancelling running runs
-- [ ] Studio: canvas, step configuration, schemas on every port, preview, runs, SQL editor,
-      catalog
+- [x] Studio (React, React Flow; embedded with `--features studio`): pipeline canvas with
+      reject edges, step palette, step configuration, schemas on every port after
+      validation, preview, save with versions, runs with logs, schedules, catalog, SQL
+      editor, admin (connections, secrets, users, audit). Checked in a browser against a
+      live server; no automated UI tests in CI yet (CI type-checks and builds it)
 
 ### Phase 4: enterprise on premises
 
 - [ ] Postgres metadata store and several workers sharing a queue with leases
-- [ ] Postgres wire protocol endpoint for BI tools
+- [x] Postgres wire protocol endpoint for BI tools (`serve --pg-bind`): sign-in with a
+      Datakiln editor's password or API token, read-only (tested with a real client:
+      DDL, DML, COPY refused; prepared statements work); lakehouse tables refreshed every
+      10 s. No TLS on this endpoint yet
 - [x] Change data capture from Postgres (`source.postgres_cdc`): logical slot with
       `test_decoding`, changes peeked during the run, slot advanced only after every sink
       committed (tested: a failed run re-reads the same changes); Delta merge applies

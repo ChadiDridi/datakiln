@@ -213,6 +213,14 @@ impl Warehouse {
     }
 }
 
+/// A DataFusion table for a Delta table, scanned with `ctx`'s settings.
+pub async fn table_provider(
+    ctx: &SessionContext,
+    t: &DeltaTable,
+) -> Result<Arc<dyn datafusion::datasource::TableProvider>, EngineError> {
+    provider(ctx, t).await
+}
+
 pub(crate) async fn provider(
     ctx: &SessionContext,
     t: &DeltaTable,

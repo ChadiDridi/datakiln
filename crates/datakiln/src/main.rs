@@ -97,6 +97,9 @@ enum Command {
         /// Runs executed at the same time.
         #[arg(long, default_value_t = 2)]
         max_runs: usize,
+        /// Also serve read-only SQL over the PostgreSQL protocol here (e.g. 127.0.0.1:5433).
+        #[arg(long, env = "DATAKILN_PG_BIND")]
+        pg_bind: Option<std::net::SocketAddr>,
         #[command(flatten)]
         engine: EngineArgs,
     },
@@ -260,12 +263,13 @@ async fn main() {
 
 async fn real_main() -> Result<()> {
     match Cli::parse().command {
-        Command::Serve { data_dir, bind, data_roots, warehouse, max_runs, engine } => {
+        Command::Serve { data_dir, bind, data_roots, warehouse, max_runs, pg_bind, engine } => {
             let mut cfg = kiln_server::ServerConfig::new(data_dir);
             cfg.bind = bind;
             cfg.data_roots = data_roots;
             cfg.warehouse = warehouse;
             cfg.max_concurrent_runs = max_runs;
+            cfg.pg_bind = pg_bind;
             cfg.engine = engine.options()?;
             kiln_server::serve(cfg).await.map_err(|e| anyhow!("{e}"))?;
         }

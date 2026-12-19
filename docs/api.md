@@ -101,6 +101,18 @@ are encrypted (AES-256-GCM) and can be written, never read back.
 | `POST /api/sql` | `{query, limit?}` | `{columns, rows, millis}`; read-only (no DDL, DML, `COPY`, `SET`), at most 10 000 rows |
 | `GET /api/audit?limit=` | | `[{ts, actor, action, target, detail}]` (admin) |
 
+## SQL over the PostgreSQL protocol
+
+`datakiln serve --pg-bind 127.0.0.1:5433` also accepts PostgreSQL clients (psql, BI
+tools) for read-only SQL over the lakehouse:
+
+```sh
+psql "host=127.0.0.1 port=5433 user=admin dbname=datakiln"   # password, or an API token
+```
+
+Editors and admins may sign in. The password travels in clear text: keep the loopback
+address or put TLS in front.
+
 ## Limits of this version
 
 - One server process; the run queue lives in SQLite. Several workers sharing a queue are

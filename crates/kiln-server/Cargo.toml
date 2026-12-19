@@ -32,6 +32,8 @@ aes-gcm = "0.10"
 sha2 = "0.10"
 base64 = "0.22"
 croner = "2"
+datafusion-postgres = "0.19"
+async-trait.workspace = true
 url.workspace = true
 rust-embed = { version = "8", optional = true }
 mime_guess = { version = "2", optional = true }
@@ -40,3 +42,4 @@ mime_guess = { version = "2", optional = true }
 tempfile.workspace = true
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
+tokio-postgres.workspace = true
