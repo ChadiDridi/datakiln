@@ -12,6 +12,7 @@ pub mod functions;
 pub mod lakehouse;
 mod postgres;
 mod run;
+mod sandbox;
 mod session;
 mod shared;
 mod sink;

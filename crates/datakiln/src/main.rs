@@ -80,6 +80,26 @@ enum Command {
         #[command(subcommand)]
         action: TableCommand,
     },
+    /// Start the server: REST API, run queue, schedules, users and the Studio.
+    Serve {
+        /// Metadata, master key, state and default data locations.
+        #[arg(long, env = "DATAKILN_DATA_DIR", default_value = "datakiln-data")]
+        data_dir: PathBuf,
+        /// Address to listen on. Keep the loopback default unless a TLS proxy is in front.
+        #[arg(long, env = "DATAKILN_BIND", default_value = "127.0.0.1:7070")]
+        bind: std::net::SocketAddr,
+        /// Directory pipelines may read and write. Repeatable. Default: <data-dir>/files.
+        #[arg(long = "data-root", value_name = "DIR")]
+        data_roots: Vec<PathBuf>,
+        /// Lakehouse location (directory or s3://bucket/prefix). Default: <data-dir>/warehouse.
+        #[arg(long, env = "DATAKILN_WAREHOUSE")]
+        warehouse: Option<String>,
+        /// Runs executed at the same time.
+        #[arg(long, default_value_t = 2)]
+        max_runs: usize,
+        #[command(flatten)]
+        engine: EngineArgs,
+    },
     /// Generate a synthetic orders CSV for tests and benchmarks.
     GenOrders {
         #[arg(long)]
@@ -240,6 +260,15 @@ async fn main() {
 
 async fn real_main() -> Result<()> {
     match Cli::parse().command {
+        Command::Serve { data_dir, bind, data_roots, warehouse, max_runs, engine } => {
+            let mut cfg = kiln_server::ServerConfig::new(data_dir);
+            cfg.bind = bind;
+            cfg.data_roots = data_roots;
+            cfg.warehouse = warehouse;
+            cfg.max_concurrent_runs = max_runs;
+            cfg.engine = engine.options()?;
+            kiln_server::serve(cfg).await.map_err(|e| anyhow!("{e}"))?;
+        }
         Command::Validate { spec, params, warehouse, json } => {
             let c = load(&spec, &params, &warehouse, &EngineOptions::default(), false).await?;
             let schemas = c.schemas();

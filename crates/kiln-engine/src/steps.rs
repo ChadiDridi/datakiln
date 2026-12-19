@@ -55,6 +55,7 @@ pub(crate) struct StepCtx<'a> {
     pub connections: &'a kiln_spec::Connections,
     /// The saved watermark of this step, for incremental sources.
     pub watermark: Option<&'a crate::state::Watermark>,
+    pub data_roots: &'a [PathBuf],
 }
 
 pub(crate) struct Built {
@@ -101,7 +102,11 @@ fn require_column(df: &DataFrame, name: &str) -> R<()> {
 
 fn resolve_path(sc: &StepCtx, raw: &str) -> R<PathBuf> {
     let p = PathBuf::from(sc.params.substitute_text(raw)?);
-    Ok(if p.is_absolute() { p } else { sc.base_dir.join(p) })
+    let p = if p.is_absolute() { p } else { sc.base_dir.join(p) };
+    if !sc.data_roots.is_empty() && !crate::sandbox::within(&p, sc.data_roots) {
+        return Err(format!("path {} is outside the allowed data directories", p.display()));
+    }
+    Ok(p)
 }
 
 fn expect_inputs(inputs: &IndexMap<String, DataFrame>, ports: &[&str]) -> R<()> {

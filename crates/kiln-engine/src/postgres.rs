@@ -35,6 +35,7 @@ use tokio_postgres::types::Type;
 use tokio_postgres::{Client, NoTls};
 
 const BATCH_ROWS: usize = 8192;
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 fn pg_err(e: tokio_postgres::Error) -> EngineError {
     // tokio-postgres errors never include the connection string.
@@ -43,7 +44,10 @@ fn pg_err(e: tokio_postgres::Error) -> EngineError {
 }
 
 pub(crate) async fn connect(url: &str) -> Result<Client, EngineError> {
-    let (client, conn) = tokio_postgres::connect(url, NoTls).await.map_err(pg_err)?;
+    let (client, conn) = tokio::time::timeout(CONNECT_TIMEOUT, tokio_postgres::connect(url, NoTls))
+        .await
+        .map_err(|_| EngineError::Other(format!("postgres: no connection within {CONNECT_TIMEOUT:?}")))?
+        .map_err(pg_err)?;
     tokio::spawn(async move {
         let _ = conn.await;
     });

@@ -27,6 +27,9 @@ pub struct CompileOptions {
     /// Where incremental sources keep their watermarks. Without it, incremental sources
     /// start from `initial` every run and nothing is saved.
     pub state_dir: Option<PathBuf>,
+    /// When not empty, file steps may only read and write under these directories
+    /// (servers set this; the CLI does not).
+    pub data_roots: Vec<PathBuf>,
 }
 
 impl Default for CompileOptions {
@@ -40,6 +43,7 @@ impl Default for CompileOptions {
             warehouse: None,
             connections: Default::default(),
             state_dir: None,
+            data_roots: Vec::new(),
         }
     }
 }
@@ -170,6 +174,7 @@ pub async fn compile(spec: PipelineSpec, ctx: SessionContext, opts: &CompileOpti
             scratch: &scratch,
             connections: &opts.connections,
             watermark: state.watermarks.get(&step.id),
+            data_roots: &opts.data_roots,
         };
         match steps::build(&sc, inputs).await {
             Ok(built) => {

@@ -1,0 +1,42 @@
+[package]
+name = "kiln-server"
+description = "Datakiln server: REST API, metadata, runs, schedules, users and the Studio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+# Embed the Studio web app (needs `npm run build` in studio/ first).
+studio = ["dep:rust-embed", "dep:mime_guess"]
+
+[dependencies]
+kiln-spec.workspace = true
+kiln-engine.workspace = true
+datafusion.workspace = true
+arrow = { workspace = true, features = ["json"] }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde-saphyr.workspace = true
+thiserror.workspace = true
+chrono.workspace = true
+futures.workspace = true
+indexmap.workspace = true
+axum = "0.8"
+rusqlite = { version = "0.37", features = ["bundled"] }
+argon2 = "0.5"
+aes-gcm = "0.10"
+sha2 = "0.10"
+base64 = "0.22"
+croner = "2"
+url.workspace = true
+rust-embed = { version = "8", optional = true }
+mime_guess = { version = "2", optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"

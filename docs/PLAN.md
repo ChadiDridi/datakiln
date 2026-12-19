@@ -90,8 +90,17 @@ when the server sends compiled pipelines to workers.
 
 ### Phase 3: server and Studio
 
-- [ ] `datakiln serve`: REST API, metadata store, run history and logs, cron schedules
-- [ ] Users, API tokens, roles, encrypted connection secrets, audit log
+- [x] `datakiln serve`: REST API ([docs/api.md](api.md)), SQLite metadata store, versioned
+      pipelines, run queue with history and logs (one run per pipeline at a time,
+      interrupted runs failed on restart), cron schedules (tested: a schedule fires)
+- [x] Users with roles (viewer, editor, admin), bearer tokens hashed at rest, Argon2id
+      passwords, AES-256-GCM connection secrets that are write-only, audit log (tested:
+      every route refuses missing and forged tokens, secrets absent from every response
+      and from the database file in clear)
+- [x] Server hardening: binds 127.0.0.1 by default, file paths confined to data roots
+      (tested with `..`, absolute paths and symbolic links), read-only SQL (tested: DDL,
+      DML, COPY, SET, file URLs refused), `${env.}` refused in server connections
+- [ ] LDAP / OIDC sign-in, login rate limiting, cancelling running runs
 - [ ] Studio: canvas, step configuration, schemas on every port, preview, runs, SQL editor,
       catalog
 

@@ -29,6 +29,9 @@ pub struct ConnectionSpec {
     pub url: String,
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub options: IndexMap<String, String>,
+    /// Set once secrets are substituted into `url` (by `Connections::with_secrets`).
+    #[serde(skip)]
+    pub resolved: bool,
 }
 
 impl fmt::Debug for ConnectionSpec {
@@ -42,24 +45,46 @@ impl Connections {
     pub fn from_yaml(text: &str) -> Result<Self, String> {
         serde_saphyr::from_str(text).map_err(|e| format!("cannot parse connections: {e}"))
     }
+
+    /// For servers: substitutes `${secret.NAME}` from a secret store and refuses `${env.}`,
+    /// so people who can define connections cannot read the server's environment.
+    pub fn with_secrets(&self, lookup: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let mut out = self.clone();
+        for (name, c) in out.connections.iter_mut() {
+            if c.url.contains("${env.") {
+                return Err(format!("connection `{name}`: `${{env.}}` is not allowed here; use `${{secret.NAME}}`"));
+            }
+            c.url = substitute(&c.url, "${secret.", |k| lookup(k).ok_or_else(|| format!("secret `{k}` is not set")))
+                .map_err(|e| format!("connection `{name}`: {e}"))?;
+            c.resolved = true;
+        }
+        Ok(out)
+    }
 }
 
 impl ConnectionSpec {
-    /// The URL with `${env.NAME}` references replaced by environment values.
+    /// The URL with `${env.NAME}` references replaced by environment values (or the URL
+    /// prepared by `Connections::with_secrets`).
     pub fn resolved_url(&self) -> Result<String, String> {
+        if self.resolved {
+            return Ok(self.url.clone());
+        }
         resolve_env(&self.url, |k| std::env::var(k).ok())
     }
 }
 
 pub(crate) fn resolve_env(text: &str, get: impl Fn(&str) -> Option<String>) -> Result<String, String> {
+    substitute(text, "${env.", |k| get(k).ok_or_else(|| format!("environment variable `{k}` is not set")))
+}
+
+fn substitute(text: &str, open: &str, get: impl Fn(&str) -> Result<String, String>) -> Result<String, String> {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(start) = rest.find("${env.") {
+    while let Some(start) = rest.find(open) {
         out.push_str(&rest[..start]);
-        let after = &rest[start + 6..];
-        let end = after.find('}').ok_or("unclosed `${env.`")?;
-        let name = &after[..end];
-        out.push_str(&get(name).ok_or_else(|| format!("environment variable `{name}` is not set"))?);
+        let after = &rest[start + open.len()..];
+        let end = after.find('}').ok_or_else(|| format!("unclosed `{open}`"))?;
+        out.push_str(&get(&after[..end])?);
         rest = &after[end + 1..];
     }
     out.push_str(rest);
@@ -78,5 +103,18 @@ mod tests {
         let c =
             Connections::from_yaml("connections:\n  crm: { type: postgres, url: 'postgres://u:pw@h/db' }\n").unwrap();
         assert!(!format!("{c:?}").contains("pw@"));
+    }
+
+    #[test]
+    fn server_secrets_and_no_env() {
+        let c =
+            Connections::from_yaml("connections:\n  a: { type: postgres, url: 'postgres://u:${secret.pw}@h/db' }\n")
+                .unwrap();
+        let r = c.with_secrets(|k| (k == "pw").then(|| "x${env.HOME}".to_string())).unwrap();
+        // Substituted once: a secret's own text is not expanded again.
+        assert_eq!(r.connections["a"].resolved_url().unwrap(), "postgres://u:x${env.HOME}@h/db");
+        let e =
+            Connections::from_yaml("connections:\n  a: { type: postgres, url: 'postgres://${env.HOME}' }\n").unwrap();
+        assert!(e.with_secrets(|_| None).unwrap_err().contains("not allowed"));
     }
 }

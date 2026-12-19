@@ -11,9 +11,14 @@ rust-version.workspace = true
 name = "datakiln"
 path = "src/main.rs"
 
+[features]
+# Embed the Studio web app in `datakiln serve` (build studio/ first).
+studio = ["kiln-server/studio"]
+
 [dependencies]
 kiln-spec.workspace = true
 kiln-engine.workspace = true
+kiln-server.workspace = true
 datafusion.workspace = true
 tokio.workspace = true
 clap.workspace = true
