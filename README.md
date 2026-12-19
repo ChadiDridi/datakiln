@@ -227,7 +227,15 @@ stable names. See [deploy/helm/datakiln/values.yaml](deploy/helm/datakiln/values
 ## Performance
 
 Benchmarks live in [bench](bench/). Results are published with the hardware they ran on;
-see [bench/RESULTS.md](bench/RESULTS.md).
+see [bench/RESULTS.md](bench/RESULTS.md). Measured on one laptop (Intel i7-1355U, 32 GB):
+
+| Workload | Datakiln | DuckDB 2.0.1 |
+|---|---|---|
+| S1: 10 M-row CSV to typed Parquet, with rejects and an aggregate | 2.9 to 4.1 s | 2.0 to 2.1 s |
+| TPC-H SF10, 22 queries over Parquet, sum of medians | 28.5 s | 15.1 to 16.2 s |
+
+DuckDB is faster on one machine. Datakiln's engine is DataFusion with no tuning of its own
+yet; what it adds is the platform around it (see above).
 
 ## Repository layout
 
