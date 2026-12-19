@@ -1,0 +1,122 @@
+# Datakiln
+
+An open-source, on-premises data platform in Rust. Design data pipelines as readable YAML
+(and, soon, on a visual canvas), run them on a vectorized multi-core engine built on
+[Apache Arrow](https://arrow.apache.org/) and [Apache DataFusion](https://datafusion.apache.org/),
+store the results in open columnar formats and query them with SQL.
+
+The aim is a fast, open successor to Talend and Informatica for data integration, which also
+covers the core of what teams buy Snowflake or Databricks for, on their own servers.
+
+> **Status: early development (phase 1 of 5).** The engine and the command line work and are
+> tested. There is no server, web Studio, database connector or lakehouse table format yet.
+> See the [plan](docs/PLAN.md) for what exists and what comes next, and the
+> [architecture](docs/architecture/README.md) for the full design.
+
+## What works today
+
+- **Pipeline specs in YAML**, versioned (`apiVersion: datakiln.io/v1`), with typed
+  parameters (`${name}`) that are substituted as SQL literals, so they cannot inject SQL.
+- **Every port has a known schema before anything runs.** `datakiln validate` shows the
+  columns and types on every port and reports all problems at once, located by step.
+- **Reject ports**, the main low-code feature of Talend and Informatica: rows that fail a
+  cast, a validation rule or a lookup go to a `reject` port with an error code, message and
+  step, instead of failing the job.
+- **Migration helpers**: date formats accept Java patterns (`dd/MM/yyyy`) as well as strftime.
+- **Safe outputs**: every sink writes to a staging location; outputs appear only when the
+  whole run succeeded, so a failed run never leaves half-written files.
+- **Bounded memory**: a memory budget with spilling to a scratch directory for sorts,
+  aggregations and sort-merge joins.
+
+### Steps
+
+| Step | Purpose |
+|---|---|
+| `source.csv`, `source.parquet`, `source.json` | Read a file or a directory of files |
+| `transform.select` | Keep, drop and rename columns |
+| `transform.derive` | Add or replace columns with SQL expressions |
+| `transform.cast` | Change types (with date formats); failed rows go to `reject` |
+| `transform.validate` | Row rules; failing rows go to `reject` with the rule's message |
+| `transform.filter` | Keep rows matching a condition |
+| `transform.join` | Inner, left, right, full, semi and anti joins |
+| `transform.lookup` | Enrich from a reference set, never multiplying rows; no match goes to `reject` or stays null |
+| `transform.aggregate` | Group and aggregate |
+| `transform.sort`, `transform.dedupe` | Order rows; keep the first or last row per key |
+| `transform.union` | Union inputs by column name |
+| `transform.sql` | Any SQL query over named inputs |
+| `sink.parquet`, `sink.csv`, `sink.json` | Write files: overwrite, append or error if exists; optional partitioning |
+
+## Quick start
+
+Build from source (Rust 1.95 or later):
+
+```sh
+git clone https://github.com/ChadiDridi/datakiln
+cd datakiln
+cargo build --release
+alias datakiln=$PWD/target/release/datakiln
+```
+
+Run the example in [examples/orders](examples/orders/pipeline.yaml). It reads raw order
+exports with dates as `dd/MM/yyyy` text, types them, deduplicates, enriches them with
+countries and writes a cleaned table, a daily revenue table and two reject files:
+
+```sh
+datakiln validate examples/orders/pipeline.yaml        # schemas on every port
+datakiln preview  examples/orders/pipeline.yaml typed.reject
+datakiln run      examples/orders/pipeline.yaml -p out_dir=/tmp/orders
+datakiln sql "SELECT region, sum(revenue) FROM d GROUP BY region" -t d=/tmp/orders/daily_revenue
+```
+
+```text
++----------+-------------+------------+--------+---------+-----+--------------+-------------------------------------------------------------------------+--------------+
+| order_id | customer_id | order_date | amount | country | ... | __error_code | __error_message                                                         | __error_step |
++----------+-------------+------------+--------+---------+-----+--------------+-------------------------------------------------------------------------+--------------+
+| 3        | 103         | 04/01/2026 | N/A    | TN      | ... | CAST         | amount: cannot convert 'N/A' to decimal(12,2)                           | typed        |
+| 4        | 101         | 31/02/2026 | 45.10  | FR      | ... | CAST         | order_date: cannot convert '31/02/2026' to date with format dd/MM/yyyy  | typed        |
++----------+-------------+------------+--------+---------+-----+--------------+-------------------------------------------------------------------------+--------------+
+```
+
+A step in a pipeline looks like this:
+
+```yaml
+  - id: typed
+    type: transform.cast
+    input: raw_orders
+    config:
+      columns:
+        order_id: int64
+        order_date: { to: date, format: dd/MM/yyyy }
+        amount: decimal(12,2)
+
+  - id: cast_rejects
+    type: sink.csv
+    input: typed.reject          # <step>.<port>
+    config: { path: "${out_dir}/rejects/cast.csv", single_file: true }
+```
+
+## Performance
+
+Benchmarks live in [bench](bench/). Results are published with the hardware they ran on;
+see [bench/RESULTS.md](bench/RESULTS.md).
+
+## Repository layout
+
+| Path | Content |
+|---|---|
+| [crates/kiln-spec](crates/kiln-spec) | Spec types, parameters, graph validation |
+| [crates/kiln-engine](crates/kiln-engine) | Compiler to DataFusion plans, steps, function library, staged sinks |
+| [crates/datakiln](crates/datakiln) | The `datakiln` command |
+| [examples](examples) | Example pipelines with data |
+| [bench](bench) | Benchmark scenarios |
+| [docs](docs) | Plan and architecture |
+
+## Contributing
+
+Issues and pull requests are welcome. Run `cargo fmt`, `cargo clippy --workspace --all-targets`
+and `cargo test --workspace` before opening a pull request. Contributions are accepted under
+the Apache License 2.0, with signed-off commits (Developer Certificate of Origin).
+
+## License
+
+[Apache License 2.0](LICENSE).

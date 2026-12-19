@@ -1,0 +1,50 @@
+# Scenario S1: raw CSV export -> typed, cleaned, deduplicated Parquet + daily aggregate.
+# Data: `datakiln gen-orders --rows N --out <input>`.
+apiVersion: datakiln.io/v1
+kind: Pipeline
+metadata:
+  name: bench_s1_orders
+params:
+  input: { type: string }
+  out_dir: { type: string }
+steps:
+  - id: raw
+    type: source.csv
+    config: { path: "${input}", infer_types: false }
+  - id: typed
+    type: transform.cast
+    input: raw
+    config:
+      columns:
+        order_id: int64
+        customer_id: int64
+        order_date: { to: date, format: dd/MM/yyyy }
+        amount: decimal(12,2)
+  - id: clean
+    type: transform.derive
+    input: typed
+    config:
+      columns:
+        country: upper(trim(country))
+        order_month: date_trunc('month', order_date)
+  - id: orders
+    type: sink.parquet
+    input: clean
+    config: { path: "${out_dir}/orders" }
+  - id: monthly
+    type: transform.aggregate
+    input: clean
+    config:
+      group_by: [order_month, country]
+      aggregates:
+        orders: count(*)
+        revenue: sum(amount)
+        customers: approx_distinct(customer_id)
+  - id: monthly_table
+    type: sink.parquet
+    input: monthly
+    config: { path: "${out_dir}/monthly" }
+  - id: rejects
+    type: sink.parquet
+    input: typed.reject
+    config: { path: "${out_dir}/rejects" }

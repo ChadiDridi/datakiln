@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = ["crates/kiln-spec", "crates/kiln-engine", "crates/datakiln"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/ChadiDridi/datakiln"
+rust-version = "1.95"
+
+[workspace.dependencies]
+kiln-spec = { path = "crates/kiln-spec" }
+kiln-engine = { path = "crates/kiln-engine" }
+datafusion = { version = "56", default-features = false, features = ["parquet", "compression", "nested_expressions", "datetime_expressions", "string_expressions", "unicode_expressions", "regex_expressions", "crypto_expressions", "math_expressions", "array_expressions", "sql"] }
+arrow = { version = "60", default-features = false }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde-saphyr = "3"
+thiserror = "2"
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+futures = "0.3"
+mimalloc = { version = "0.1", default-features = false }
+indexmap = { version = "2", features = ["serde"] }
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+debug = false
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2

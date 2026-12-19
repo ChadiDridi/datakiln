@@ -1,0 +1,22 @@
+[package]
+name = "datakiln"
+description = "Datakiln: low-code data pipelines on a vectorized Rust engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "datakiln"
+path = "src/main.rs"
+
+[dependencies]
+kiln-spec.workspace = true
+kiln-engine.workspace = true
+datafusion.workspace = true
+tokio.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+mimalloc.workspace = true
+serde_json.workspace = true

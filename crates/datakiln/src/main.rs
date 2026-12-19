@@ -1,0 +1,246 @@
+//! `datakiln` command-line interface.
+
+mod datagen;
+
+use anyhow::{Context, Result, anyhow, bail};
+use clap::{Args, Parser, Subcommand};
+use kiln_engine::{CompileOptions, Compiled, EngineOptions, compile, new_session};
+use kiln_spec::{PipelineSpec, PortRef};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[derive(Parser)]
+#[command(name = "datakiln", version, about = "Low-code data pipelines on a vectorized Rust engine")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Check a pipeline spec and show the schema of every port.
+    Validate {
+        spec: PathBuf,
+        #[command(flatten)]
+        params: ParamArgs,
+        /// Print schemas as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run a pipeline on this machine.
+    Run {
+        spec: PathBuf,
+        #[command(flatten)]
+        params: ParamArgs,
+        #[command(flatten)]
+        engine: EngineArgs,
+        /// Print the run report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the first rows on a port (`step` or `step.port`; a sink shows its input).
+    Preview {
+        spec: PathBuf,
+        port: String,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[command(flatten)]
+        params: ParamArgs,
+        #[command(flatten)]
+        engine: EngineArgs,
+    },
+    /// Run a SQL query over Parquet, CSV or JSON files.
+    Sql {
+        query: String,
+        /// Register a table: `name=path` (file or directory; format from the extension,
+        /// Parquet for directories).
+        #[arg(short, long = "table", value_name = "NAME=PATH")]
+        tables: Vec<String>,
+        #[command(flatten)]
+        engine: EngineArgs,
+    },
+    /// List the step types.
+    Steps,
+    /// Generate a synthetic orders CSV for tests and benchmarks.
+    GenOrders {
+        #[arg(long)]
+        rows: u64,
+        #[arg(long)]
+        out: PathBuf,
+        /// Fraction of rows with an unparsable date or amount.
+        #[arg(long, default_value_t = 0.001)]
+        bad_ratio: f64,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+    },
+}
+
+#[derive(Args)]
+struct ParamArgs {
+    /// Pipeline parameter, `name=value`. Repeatable.
+    #[arg(short = 'p', long = "param", value_name = "NAME=VALUE")]
+    params: Vec<String>,
+}
+
+#[derive(Args)]
+struct EngineArgs {
+    /// Parallelism (default: number of cores).
+    #[arg(long)]
+    partitions: Option<usize>,
+    /// Memory budget for sorts, aggregations and joins, e.g. `4G` or `512M`.
+    #[arg(long)]
+    memory_limit: Option<String>,
+    /// Directory for spill files.
+    #[arg(long)]
+    scratch_dir: Option<PathBuf>,
+}
+
+impl EngineArgs {
+    fn options(&self) -> Result<EngineOptions> {
+        Ok(EngineOptions {
+            target_partitions: self.partitions,
+            memory_limit: self.memory_limit.as_deref().map(parse_size).transpose()?,
+            scratch_dir: self.scratch_dir.clone(),
+            batch_size: None,
+        })
+    }
+}
+
+fn parse_size(s: &str) -> Result<usize> {
+    let s = s.trim();
+    let (num, mult) = match s.chars().last().map(|c| c.to_ascii_uppercase()) {
+        Some('K') => (&s[..s.len() - 1], 1usize << 10),
+        Some('M') => (&s[..s.len() - 1], 1 << 20),
+        Some('G') => (&s[..s.len() - 1], 1 << 30),
+        _ => (s, 1),
+    };
+    let n: f64 = num.trim().parse().with_context(|| format!("invalid size `{s}`"))?;
+    Ok((n * mult as f64) as usize)
+}
+
+fn parse_kv(items: &[String], what: &str) -> Result<Vec<(String, String)>> {
+    items
+        .iter()
+        .map(|s| {
+            s.split_once('=')
+                .map(|(k, v)| (k.trim().to_string(), v.to_string()))
+                .ok_or_else(|| anyhow!("{what} `{s}` must look like name=value"))
+        })
+        .collect()
+}
+
+async fn load(spec_path: &Path, params: &ParamArgs, engine: &EngineOptions) -> Result<Compiled> {
+    let text = std::fs::read_to_string(spec_path).with_context(|| format!("read {}", spec_path.display()))?;
+    let spec = PipelineSpec::from_yaml(&text)?;
+    let base_dir =
+        spec_path.parent().map(Path::to_path_buf).filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| ".".into());
+    let opts = CompileOptions { base_dir, params: parse_kv(&params.params, "parameter")?, ..Default::default() };
+    let compiled = compile(spec, new_session(engine)?, &opts).await?;
+    for w in &compiled.warnings {
+        eprintln!("warning: {w}");
+    }
+    Ok(compiled)
+}
+
+#[tokio::main]
+async fn main() {
+    if let Err(e) = real_main().await {
+        eprintln!("error: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+async fn real_main() -> Result<()> {
+    match Cli::parse().command {
+        Command::Validate { spec, params, json } => {
+            let c = load(&spec, &params, &EngineOptions::default()).await?;
+            let schemas = c.schemas();
+            if json {
+                let v: Vec<_> = schemas
+                    .iter()
+                    .map(|(p, cols)| serde_json::json!({ "port": p.to_string(), "columns": cols }))
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            } else {
+                println!(
+                    "pipeline `{}` is valid: {} steps, sinks: {}",
+                    c.spec.metadata.name,
+                    c.spec.steps.len(),
+                    c.sink_steps().join(", ")
+                );
+                for (p, cols) in schemas {
+                    println!("\n{p}");
+                    for col in cols {
+                        println!("  {:<28} {}{}", col.name, col.data_type, if col.nullable { "" } else { " not null" });
+                    }
+                }
+            }
+        }
+        Command::Run { spec, params, engine, json } => {
+            let start = Instant::now();
+            let c = load(&spec, &params, &engine.options()?).await?;
+            let report = c.run().await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                let secs = start.elapsed().as_secs_f64();
+                println!("run {} of `{}` succeeded in {:.2}s", report.run_id, report.pipeline, secs);
+                for s in &report.sinks {
+                    println!("  {:<24} {:>14} rows  {:>8.2}s  {}", s.step, s.rows, s.millis as f64 / 1000.0, s.target);
+                }
+            }
+        }
+        Command::Preview { spec, port, limit, params, engine } => {
+            let c = load(&spec, &params, &engine.options()?).await?;
+            let r = PortRef::parse(&port).map_err(|e| anyhow!(e))?;
+            let df = match c.port(&r) {
+                Some(df) => df.clone(),
+                None if r.port == "out" => c.sink_input(&r.step).cloned().ok_or_else(|| anyhow!("no port `{port}`"))?,
+                None => bail!("no port `{port}`"),
+            };
+            df.show_limit(limit).await?;
+        }
+        Command::Sql { query, tables, engine } => {
+            let ctx = new_session(&engine.options()?)?;
+            for (name, path) in parse_kv(&tables, "table")? {
+                register(&ctx, &name, &path).await?;
+            }
+            let start = Instant::now();
+            let df = ctx.sql(&query).await?;
+            df.show().await?;
+            eprintln!("{:.3}s", start.elapsed().as_secs_f64());
+        }
+        Command::Steps => {
+            for (t, d) in kiln_engine::step_types() {
+                println!("{t:<22} {d}");
+            }
+        }
+        Command::GenOrders { rows, out, bad_ratio, seed } => {
+            let start = Instant::now();
+            datagen::orders(&out, rows, bad_ratio, seed)?;
+            eprintln!("wrote {rows} rows to {} in {:.2}s", out.display(), start.elapsed().as_secs_f64());
+        }
+    }
+    Ok(())
+}
+
+async fn register(ctx: &datafusion::prelude::SessionContext, name: &str, path: &str) -> Result<()> {
+    use datafusion::prelude::{CsvReadOptions, JsonReadOptions, ParquetReadOptions};
+    let p = Path::new(path);
+    let ext = if p.is_dir() {
+        "parquet".to_string()
+    } else {
+        p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
+    };
+    let dot = format!(".{ext}");
+    match ext.as_str() {
+        "parquet" => ctx.register_parquet(name, path, ParquetReadOptions::default().file_extension(&dot)).await?,
+        "csv" => ctx.register_csv(name, path, CsvReadOptions::new().file_extension(&dot)).await?,
+        "json" | "ndjson" => ctx.register_json(name, path, JsonReadOptions::default().file_extension(&dot)).await?,
+        _ => bail!("cannot tell the format of `{path}`: use a .parquet, .csv or .json file, or a Parquet directory"),
+    }
+    Ok(())
+}

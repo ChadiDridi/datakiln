@@ -1,0 +1,11 @@
+order_id,customer_id,order_date,amount,country,status,channel
+1,101,03/01/2026,120.50,TN,paid,web
+2,102,03/01/2026,80.00,MA,paid,store
+3,103,04/01/2026,N/A,TN,paid,web
+4,101,31/02/2026,45.10,FR,pending,phone
+5,104,05/01/2026,300.00,SN,refunded,web
+6,105,05/01/2026,15.75,TN,paid,partner
+2,102,03/01/2026,85.00,MA,paid,store
+7,106,06/01/2026,60.00,XX,paid,web
+8,107,06/01/2026,,DZ,paid,store
+9,108,07/01/2026,999.99,TN,paid,web

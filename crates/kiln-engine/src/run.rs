@@ -1,0 +1,73 @@
+use crate::{Compiled, EngineError};
+use serde::Serialize;
+use std::time::Instant;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SinkReport {
+    pub step: String,
+    pub target: String,
+    pub rows: u64,
+    pub millis: u128,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RunReport {
+    pub pipeline: String,
+    pub run_id: String,
+    pub millis: u128,
+    pub sinks: Vec<SinkReport>,
+}
+
+impl RunReport {
+    pub fn total_rows(&self) -> u64 {
+        self.sinks.iter().map(|s| s.rows).sum()
+    }
+}
+
+impl Compiled {
+    /// Runs every sink concurrently into staging, then commits all of them. If any sink
+    /// fails, nothing is committed and staging is removed.
+    pub async fn run(&self) -> Result<RunReport, EngineError> {
+        let start = Instant::now();
+        let futures = self.sinks.iter().map(|s| async move {
+            let t = Instant::now();
+            let rows = s.write_staged().await;
+            (rows, t.elapsed().as_millis())
+        });
+        let results = futures::future::join_all(futures).await;
+
+        let mut reports = Vec::new();
+        let mut first_err = None;
+        for (sink, (res, millis)) in self.sinks.iter().zip(results) {
+            match res {
+                Ok(rows) => reports.push(SinkReport {
+                    step: sink.step.clone(),
+                    target: sink.target.display().to_string(),
+                    rows,
+                    millis,
+                }),
+                Err(e) if first_err.is_none() => {
+                    first_err = Some(EngineError::Other(format!("sink `{}` failed: {e}", sink.step)))
+                }
+                Err(_) => {}
+            }
+        }
+        if let Some(e) = first_err {
+            self.sinks.iter().for_each(|s| s.abort());
+            return Err(e);
+        }
+        for (i, sink) in self.sinks.iter().enumerate() {
+            if let Err(e) = sink.commit() {
+                // Sinks before `i` are already visible; the rest are discarded.
+                self.sinks[i + 1..].iter().for_each(|s| s.abort());
+                return Err(e);
+            }
+        }
+        Ok(RunReport {
+            pipeline: self.spec.metadata.name.clone(),
+            run_id: self.run_id.clone(),
+            millis: start.elapsed().as_millis(),
+            sinks: reports,
+        })
+    }
+}

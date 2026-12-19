@@ -1,0 +1,23 @@
+[package]
+name = "kiln-engine"
+description = "Datakiln compiler and execution engine on Apache DataFusion"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+kiln-spec.workspace = true
+datafusion.workspace = true
+arrow.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+chrono.workspace = true
+futures.workspace = true
+indexmap.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

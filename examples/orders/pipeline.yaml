@@ -1,0 +1,92 @@
+apiVersion: datakiln.io/v1
+kind: Pipeline
+metadata:
+  name: load_orders
+  description: Clean raw order exports, enrich them with countries and build a daily revenue table.
+params:
+  out_dir: { type: string, default: out }
+  min_amount: { type: float, default: 0 }
+steps:
+  - id: raw_orders
+    type: source.csv
+    config:
+      path: data/orders.csv
+      infer_types: false          # read text as text; the cast step decides types
+
+  - id: typed
+    type: transform.cast
+    input: raw_orders
+    config:
+      columns:
+        order_id: int64
+        customer_id: int64
+        order_date: { to: date, format: dd/MM/yyyy }   # Java pattern, as in Talend
+        amount: decimal(12,2)
+      # The reject port is connected below, so bad rows are routed, not fatal.
+
+  - id: latest
+    type: transform.dedupe
+    input: typed
+    config:
+      keys: [order_id]
+      order_by: [amount desc]
+      keep: first
+
+  - id: not_refunded
+    type: transform.filter
+    input: latest
+    config:
+      condition: status <> 'refunded' AND coalesce(amount, 0) >= ${min_amount}
+
+  - id: countries
+    type: source.csv
+    config: { path: data/countries.csv }
+
+  - id: with_country
+    type: transform.lookup
+    inputs: { in: not_refunded, lookup: countries }
+    config:
+      keys: { country: code }
+      columns: [country_name, region]
+      # Unknown countries go to the reject port.
+
+  - id: enriched
+    type: transform.derive
+    input: with_country
+    config:
+      columns:
+        order_year: date_part('year', order_date)
+        amount_class: CASE WHEN amount >= 100 THEN 'large' ELSE 'small' END
+
+  - id: daily
+    type: transform.aggregate
+    input: enriched
+    config:
+      group_by: [order_date, region]
+      aggregates:
+        orders: count(order_id)
+        revenue: sum(amount)
+
+  - id: orders_table
+    type: sink.parquet
+    input: enriched
+    config: { path: "${out_dir}/orders" }
+
+  - id: daily_table
+    type: sink.parquet
+    input: daily
+    config: { path: "${out_dir}/daily_revenue" }
+
+  - id: cast_rejects
+    type: sink.csv
+    input: typed.reject
+    config: { path: "${out_dir}/rejects/cast.csv", single_file: true }
+
+  - id: lookup_rejects
+    type: sink.csv
+    input: with_country.reject
+    config: { path: "${out_dir}/rejects/unknown_country.csv", single_file: true }
+
+layout:
+  raw_orders: [40, 120]
+  typed: [240, 120]
