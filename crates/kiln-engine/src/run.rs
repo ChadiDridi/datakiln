@@ -76,6 +76,14 @@ impl Compiled {
         {
             crate::state::save(dir, &self.spec.metadata.name, &self.watermarks)?;
         }
+        for hook in &self.after_commit {
+            hook.run().await.map_err(|e| {
+                EngineError::Other(format!(
+                    "outputs were committed, but saving the read position failed (the next run will read \
+                     the same changes again): {e}"
+                ))
+            })?;
+        }
         Ok(RunReport {
             pipeline: self.spec.metadata.name.clone(),
             run_id: self.run_id.clone(),

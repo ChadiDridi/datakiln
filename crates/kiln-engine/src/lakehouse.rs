@@ -230,7 +230,13 @@ pub(crate) enum DeltaMode {
     /// Upsert on `keys`: update matching rows, insert the others.
     Merge,
     ErrorIfExists,
+    /// Slowly changing dimension, type 2: a changed row closes the current version
+    /// (`valid_to`, `is_current = false`) and adds a new one; history is kept.
+    Scd2,
 }
+
+/// Columns added by `mode: scd2`.
+pub(crate) const SCD2_COLUMNS: [&str; 3] = ["valid_from", "valid_to", "is_current"];
 
 pub(crate) struct DeltaSink {
     pub table: String,
@@ -240,6 +246,12 @@ pub(crate) struct DeltaSink {
     pub partition_by: Vec<String>,
     /// Add new input columns to the table instead of failing.
     pub add_columns: bool,
+    /// scd2: columns whose change creates a new version (default: all but the keys).
+    pub track: Vec<String>,
+    /// scd2: the input is a full snapshot; current rows whose key is absent get closed.
+    pub close_missing: bool,
+    /// merge: input rows matching this SQL condition delete the target row.
+    pub delete_when: Option<String>,
     pub ctx: SessionContext,
 }
 
@@ -260,6 +272,33 @@ impl crate::sink::StagedSink for DeltaSink {
         let session: Arc<dyn Session> = Arc::new(state);
         let exists = table.version().is_some();
 
+        if self.mode == DeltaMode::Scd2 {
+            return self.scd2(table, input, session, exists).await;
+        }
+
+        // Merge: columns named `__...` (change metadata such as `__op`) drive the merge but
+        // are not written to the table.
+        let (input, delete_when) = if self.mode == DeltaMode::Merge {
+            let delete_when = match &self.delete_when {
+                Some(text) => Some(input.parse_sql_expr(text)?),
+                None => None,
+            };
+            let mut input = input;
+            if !exists && let Some(d) = &delete_when {
+                input = input.filter(datafusion::logical_expr::not(d.clone().is_true()))?;
+            }
+            (input, delete_when)
+        } else {
+            (input, None)
+        };
+        let written: Vec<String> = input
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .filter(|c| self.mode != DeltaMode::Merge || !c.starts_with("__"))
+            .collect();
+
         if self.mode == DeltaMode::Merge && exists {
             let source = |c: &str| Expr::Column(Column::new(Some("source"), c));
             let target = |c: &str| Expr::Column(Column::new(Some("target"), c));
@@ -269,29 +308,56 @@ impl crate::sink::StagedSink for DeltaSink {
                 .map(|k| target(k).eq(source(k)))
                 .reduce(Expr::and)
                 .ok_or_else(|| EngineError::Other("merge needs `keys`".into()))?;
-            let columns: Vec<String> = input.schema().fields().iter().map(|f| f.name().clone()).collect();
-            let updates = columns.clone();
-            table
+            // The condition is written over input columns; in the merge they are `source.*`.
+            let delete_when = delete_when
+                .map(|d| {
+                    use datafusion::common::tree_node::{Transformed, TreeNode};
+                    d.transform(|e| {
+                        Ok(match e {
+                            Expr::Column(c) => Transformed::yes(source(&c.name)),
+                            e => Transformed::no(e),
+                        })
+                    })
+                    .map(|t| t.data)
+                })
+                .transpose()?;
+            let columns = written.clone();
+            let updates = written.clone();
+            let mut merge = table
                 .merge(input, predicate)
                 .with_source_alias("source")
                 .with_target_alias("target")
                 .with_merge_schema(self.add_columns)
-                .with_session_state(session)
-                .when_matched_update(move |u| {
+                .with_session_state(session);
+            if let Some(d) = &delete_when {
+                let d = d.clone();
+                merge = merge.when_matched_delete(|x| x.predicate(d.is_true())).map_err(delta_err)?;
+            }
+            let not_deleted = delete_when.clone().map(|d| datafusion::logical_expr::not(d.is_true()));
+            merge = merge
+                .when_matched_update(|u| {
                     updates.iter().fold(u, |u, c| u.update(Column::from_name(c.clone()), source(c)))
                 })
                 .map_err(delta_err)?
-                .when_not_matched_insert(move |i| {
-                    columns.iter().fold(i, |i, c| i.set(Column::from_name(c.clone()), source(c)))
+                .when_not_matched_insert(|i| {
+                    let i = columns.iter().fold(i, |i, c| i.set(Column::from_name(c.clone()), source(c)));
+                    match not_deleted {
+                        Some(p) => i.predicate(p),
+                        None => i,
+                    }
                 })
-                .map_err(delta_err)?
-                .await
                 .map_err(delta_err)?;
+            merge.await.map_err(delta_err)?;
             return Ok(());
         }
+        let input = if self.mode == DeltaMode::Merge {
+            input.select_columns(&written.iter().map(String::as_str).collect::<Vec<_>>())?
+        } else {
+            input
+        };
 
         let save = match self.mode {
-            DeltaMode::Append | DeltaMode::Merge => SaveMode::Append,
+            DeltaMode::Append | DeltaMode::Merge | DeltaMode::Scd2 => SaveMode::Append,
             DeltaMode::Overwrite => SaveMode::Overwrite,
             DeltaMode::ErrorIfExists => SaveMode::ErrorIfExists,
         };
@@ -308,6 +374,131 @@ impl crate::sink::StagedSink for DeltaSink {
             w = w.with_schema_mode(if save == SaveMode::Overwrite { SchemaMode::Overwrite } else { SchemaMode::Merge });
         }
         w.await.map_err(delta_err)?;
+        Ok(())
+    }
+}
+
+impl DeltaSink {
+    /// SCD type 2 in one Delta merge. The source is the input twice: once keyed by the
+    /// business keys (to close changed current rows) and once, for changed rows only, with
+    /// null merge keys (so they never match and are inserted as new versions).
+    async fn scd2(
+        &self,
+        table: DeltaTable,
+        input: DataFrame,
+        session: Arc<dyn Session>,
+        exists: bool,
+    ) -> Result<(), EngineError> {
+        use datafusion::common::ScalarValue;
+        use datafusion::logical_expr::{JoinType, Operator, binary_expr, cast, col, ident, lit};
+        let ts_type = datafusion::arrow::datatypes::DataType::Timestamp(
+            datafusion::arrow::datatypes::TimeUnit::Microsecond,
+            Some("UTC".into()),
+        );
+        let now =
+            lit(ScalarValue::TimestampMicrosecond(Some(chrono::Utc::now().timestamp_micros()), Some("UTC".into())));
+        let no_end = cast(lit(ScalarValue::Null), ts_type.clone());
+        let columns: Vec<String> = input.schema().fields().iter().map(|f| f.name().clone()).collect();
+
+        if !exists {
+            let first = input
+                .with_column("valid_from", now.clone())?
+                .with_column("valid_to", no_end)?
+                .with_column("is_current", lit(true))?;
+            table
+                .write(Vec::new())
+                .with_input_plan(first.logical_plan().clone())
+                .with_save_mode(SaveMode::Append)
+                .with_session_state(session)
+                .with_table_name(&self.table)
+                .await
+                .map_err(delta_err)?;
+            return Ok(());
+        }
+
+        let track: Vec<String> = if self.track.is_empty() {
+            columns.iter().filter(|c| !self.keys.contains(c)).cloned().collect()
+        } else {
+            self.track.clone()
+        };
+        let mk = |k: &str| format!("__dk_mk_{k}");
+        let tk = |k: &str| format!("__dk_t_{k}");
+
+        // Current target rows, renamed so they can be joined to the input.
+        let provider = provider(&self.ctx, &table).await?;
+        let current = self
+            .ctx
+            .read_table(provider)?
+            .filter(col("is_current").eq(lit(true)))?
+            .select(self.keys.iter().chain(&track).map(|c| ident(c).alias(tk(c))).collect::<Vec<_>>())?;
+        let distinct = |a: Expr, b: Expr| binary_expr(a, Operator::IsDistinctFrom, b);
+        let changed_vs = |prefix: &dyn Fn(&str) -> Expr| {
+            track.iter().map(|c| distinct(prefix(c), ident(c))).reduce(Expr::or).unwrap_or(lit(false))
+        };
+        let key_types: Vec<_> = self
+            .keys
+            .iter()
+            .map(|k| input.schema().field_with_unqualified_name(k).map(|f| f.data_type().clone()))
+            .collect::<Result<_, _>>()?;
+
+        let left_keys: Vec<&str> = self.keys.iter().map(String::as_str).collect();
+        let right_keys: Vec<String> = self.keys.iter().map(|k| tk(k)).collect();
+        let right_refs: Vec<&str> = right_keys.iter().map(String::as_str).collect();
+        let new_versions = input
+            .clone()
+            .join(current, JoinType::Inner, &left_keys, &right_refs, None)?
+            .filter(changed_vs(&|c| ident(tk(c))))?
+            .select(
+                columns
+                    .iter()
+                    .map(ident)
+                    .chain(
+                        self.keys
+                            .iter()
+                            .zip(&key_types)
+                            .map(|(k, t)| cast(lit(ScalarValue::Null), t.clone()).alias(mk(k))),
+                    )
+                    .collect::<Vec<_>>(),
+            )?;
+        let keyed = input.select(
+            columns.iter().map(ident).chain(self.keys.iter().map(|k| ident(k).alias(mk(k)))).collect::<Vec<_>>(),
+        )?;
+        let staged = keyed.union(new_versions)?;
+
+        let source = |c: &str| Expr::Column(Column::new(Some("source"), c));
+        let target = |c: &str| Expr::Column(Column::new(Some("target"), c));
+        let on =
+            self.keys.iter().map(|k| target(k).eq(source(&mk(k)))).fold(target("is_current").eq(lit(true)), Expr::and);
+        let changed = track.iter().map(|c| distinct(target(c), source(c))).reduce(Expr::or).unwrap_or(lit(false));
+        let inserts = columns.clone();
+        let mut merge = table
+            .merge(staged, on)
+            .with_source_alias("source")
+            .with_target_alias("target")
+            .with_session_state(session)
+            .when_matched_update(|u| {
+                u.predicate(changed).update("is_current", lit(false)).update("valid_to", now.clone())
+            })
+            .map_err(delta_err)?
+            .when_not_matched_insert(|i| {
+                inserts
+                    .iter()
+                    .fold(i, |i, c| i.set(Column::from_name(c.clone()), source(c)))
+                    .set("valid_from", now.clone())
+                    .set("valid_to", cast(lit(ScalarValue::Null), ts_type.clone()))
+                    .set("is_current", lit(true))
+            })
+            .map_err(delta_err)?;
+        if self.close_missing {
+            merge = merge
+                .when_not_matched_by_source_update(|u| {
+                    u.predicate(target("is_current").eq(lit(true)))
+                        .update("is_current", lit(false))
+                        .update("valid_to", now.clone())
+                })
+                .map_err(delta_err)?;
+        }
+        merge.await.map_err(delta_err)?;
         Ok(())
     }
 }

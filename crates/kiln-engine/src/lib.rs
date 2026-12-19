@@ -6,6 +6,7 @@
 //! Running a pipeline executes one plan per sink concurrently, writes each sink to a
 //! staging location and makes all outputs visible only after every sink has succeeded.
 
+mod cdc;
 mod compile;
 mod error;
 pub mod functions;

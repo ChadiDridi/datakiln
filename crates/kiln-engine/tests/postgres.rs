@@ -249,3 +249,104 @@ steps:
     let err = run(tmp.path(), &spec("SELECT 0.00000000001::numeric AS v")).await.unwrap_err();
     assert!(err.contains("decimal places"), "{err}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cdc_into_lakehouse_with_deletes() {
+    let Some(url) = url() else {
+        eprintln!("skipped: DATAKILN_TEST_PG_URL not set");
+        return;
+    };
+    let c = client(&url).await;
+    let s = schema(&c, "cdc").await;
+    let slot = format!("dk_test_slot_{}", std::process::id());
+    c.batch_execute(&format!("CREATE TABLE {s}.cust (id int PRIMARY KEY, name text)")).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let wh = kiln_engine::Warehouse::new(&tmp.path().join("wh").to_string_lossy()).unwrap();
+    let spec = |extra: &str| {
+        format!(
+            r#"
+apiVersion: datakiln.io/v1
+kind: Pipeline
+metadata: {{ name: cdc }}
+steps:
+  - id: changes
+    type: source.postgres_cdc
+    connection: db
+    config: {{ table: {s}.cust, slot: {slot} }}
+  - id: latest
+    type: transform.dedupe
+    input: changes
+    config: {{ keys: [id], order_by: [__seq desc], keep: first }}
+  - id: typed
+    type: transform.cast
+    input: latest
+    config: {{ columns: {{ id: int32 }} }}
+  - id: lake
+    type: sink.lakehouse
+    input: typed
+    config: {{ table: crm.customers, mode: merge, keys: [id], delete_when: "__op = 'delete'" }}
+{extra}"#
+        )
+    };
+    let run = |spec: String| {
+        let wh = wh.clone();
+        let dir = tmp.path().to_path_buf();
+        async move {
+            let opts = CompileOptions {
+                base_dir: dir.clone(),
+                connections: connections(),
+                warehouse: Some(wh),
+                scratch_dir: Some(dir.join("scratch")),
+                ..Default::default()
+            };
+            let c = compile(
+                PipelineSpec::from_yaml(&spec).unwrap(),
+                new_session(&EngineOptions::default()).unwrap(),
+                &opts,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            c.run().await.map_err(|e| e.to_string())
+        }
+    };
+    let rows = |wh: kiln_engine::Warehouse| async move {
+        let ctx = new_session(&EngineOptions::default()).unwrap();
+        wh.register_all(&ctx).await.unwrap();
+        let b = ctx.sql("SELECT id, name FROM crm.customers ORDER BY id").await.unwrap().collect().await.unwrap();
+        pretty_format_batches(&b).unwrap().to_string()
+    };
+
+    // First run creates the slot: nothing before it is captured.
+    assert_eq!(run(spec("")).await.unwrap().sinks[0].rows, 0);
+    c.batch_execute(&format!(
+        "INSERT INTO {s}.cust VALUES (1, 'ann'), (2, 'bob');
+         UPDATE {s}.cust SET name = 'ann b' WHERE id = 1;
+         DELETE FROM {s}.cust WHERE id = 2;
+         INSERT INTO {s}.cust VALUES (3, 'it''s cid');"
+    ))
+    .await
+    .unwrap();
+    let r = run(spec("")).await.unwrap();
+    assert_eq!(r.sinks[0].rows, 3, "latest change per key: 1 update, 2 delete, 3 insert");
+    let got = rows(wh.clone()).await;
+    assert!(got.contains("| 1  | ann b    |") && got.contains("| 3  | it's cid |") && !got.contains("| 2 "), "\n{got}");
+
+    // A failed run does not consume the changes.
+    c.batch_execute(&format!("INSERT INTO {s}.cust VALUES (4, 'dan'); DELETE FROM {s}.cust WHERE id = 1;"))
+        .await
+        .unwrap();
+    let failing = spec(
+        "  - { id: strict, type: transform.cast, input: changes, config: { columns: { name: int64 } } }\n  - { id: o, type: sink.csv, input: strict, config: { path: o } }\n",
+    );
+    assert!(run(failing).await.is_err());
+    assert_eq!(rows(wh.clone()).await, got, "the failed run must not change the table");
+    let r = run(spec("")).await.unwrap();
+    assert_eq!(r.sinks[0].rows, 2);
+    let got = rows(wh.clone()).await;
+    assert!(got.contains("| 3  | it's cid |") && got.contains("| 4  | dan ") && !got.contains("| 1 "), "\n{got}");
+    // Consumed: nothing left.
+    assert_eq!(run(spec("")).await.unwrap().sinks[0].rows, 0);
+
+    c.execute("SELECT pg_drop_replication_slot($1)", &[&slot]).await.unwrap();
+    c.batch_execute(&format!("DROP SCHEMA {s} CASCADE")).await.unwrap();
+}

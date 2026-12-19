@@ -108,7 +108,13 @@ when the server sends compiled pipelines to workers.
 
 - [ ] Postgres metadata store and several workers sharing a queue with leases
 - [ ] Postgres wire protocol endpoint for BI tools
-- [ ] Change data capture from Postgres, SCD type 2, Kafka source and sink
+- [x] Change data capture from Postgres (`source.postgres_cdc`): logical slot with
+      `test_decoding`, changes peeked during the run, slot advanced only after every sink
+      committed (tested: a failed run re-reads the same changes); Delta merge applies
+      deletes with `delete_when`
+- [x] SCD type 2 (`sink.lakehouse` mode `scd2`): one Delta merge closes changed versions
+      and inserts new ones, optional closing of keys missing from a snapshot (tested)
+- [ ] Kafka source and sink
 - [ ] Data quality results per run, table lineage, Talend job importer (subset)
 
 ### Phase 5: scale out

@@ -37,6 +37,7 @@ pub(crate) const STEP_TYPES: &[(&str, &str)] = &[
     ("sink.lakehouse", "Write a lakehouse (Delta) table: append, overwrite, merge on keys"),
     ("source.postgres", "Read a PostgreSQL table or query, optionally incremental or partitioned"),
     ("sink.postgres", "Write a PostgreSQL table: append, overwrite, merge (upsert) on keys"),
+    ("source.postgres_cdc", "Changes (insert, update, delete) of a PostgreSQL table from a logical slot"),
 ];
 
 pub(crate) struct StepCtx<'a> {
@@ -56,6 +57,8 @@ pub(crate) struct StepCtx<'a> {
     /// The saved watermark of this step, for incremental sources.
     pub watermark: Option<&'a crate::state::Watermark>,
     pub data_roots: &'a [PathBuf],
+    /// Work to do after every sink has committed (e.g. advance a replication slot).
+    pub after_commit: &'a std::sync::Mutex<Vec<std::sync::Arc<dyn crate::sink::AfterCommit>>>,
 }
 
 pub(crate) struct Built {
@@ -138,6 +141,10 @@ pub(crate) async fn build(sc: &StepCtx<'_>, mut inputs: IndexMap<String, DataFra
         expect_inputs(&inputs, &[])?;
         let (df, watermark) = postgres_source(sc).await?;
         return Ok(Built { watermark, ..out(df) });
+    }
+    if t == "source.postgres_cdc" {
+        expect_inputs(&inputs, &[])?;
+        return Ok(out(postgres_cdc(sc).await?));
     }
     if t == "sink.postgres" {
         expect_inputs(&inputs, &["in"])?;
@@ -961,6 +968,15 @@ struct LakehouseSink {
     partition_by: Vec<String>,
     #[serde(default)]
     on_schema_change: OnSchemaChange,
+    /// scd2: columns whose change creates a new version (default: all but the keys).
+    #[serde(default)]
+    track: Vec<String>,
+    /// scd2: the input is a full snapshot; close current rows whose key is absent.
+    #[serde(default)]
+    close_missing: bool,
+    /// merge: input rows matching this condition delete the matching row (e.g. CDC deletes).
+    #[serde(default)]
+    delete_when: Option<String>,
 }
 
 fn lakehouse_sink(sc: &StepCtx, df: DataFrame) -> R<SinkPlan> {
@@ -969,13 +985,30 @@ fn lakehouse_sink(sc: &StepCtx, df: DataFrame) -> R<SinkPlan> {
     let table = sc.params.substitute_text(&cfg.table)?;
     let wh = warehouse(sc)?;
     let url = wh.table_url(&table)?;
-    match (cfg.mode, cfg.keys.is_empty()) {
-        (DeltaMode::Merge, true) => return Err("mode: merge needs `keys`".into()),
-        (m, false) if m != DeltaMode::Merge => return Err("`keys` only applies to mode: merge".into()),
+    let keyed = matches!(cfg.mode, DeltaMode::Merge | DeltaMode::Scd2);
+    match (keyed, cfg.keys.is_empty()) {
+        (true, true) => return Err("modes merge and scd2 need `keys`".into()),
+        (false, false) => return Err("`keys` only applies to modes merge and scd2".into()),
         _ => {}
     }
-    for c in cfg.keys.iter().chain(&cfg.partition_by) {
+    if cfg.mode != DeltaMode::Merge && cfg.delete_when.is_some() {
+        return Err("`delete_when` only applies to mode: merge".into());
+    }
+    if let Some(d) = &cfg.delete_when {
+        expr(sc, &df, d)?;
+    }
+    if cfg.mode != DeltaMode::Scd2 && (!cfg.track.is_empty() || cfg.close_missing) {
+        return Err("`track` and `close_missing` only apply to mode: scd2".into());
+    }
+    for c in cfg.keys.iter().chain(&cfg.partition_by).chain(&cfg.track) {
         require_column(&df, c)?;
+    }
+    if cfg.mode == DeltaMode::Scd2 {
+        for c in crate::lakehouse::SCD2_COLUMNS {
+            if df.schema().fields().iter().any(|f| f.name() == c) {
+                return Err(format!("mode: scd2 adds the column `{c}`; the input must not have it"));
+            }
+        }
     }
     // For remote tables, the URL stands in for a path in reports and overlap checks.
     let target = wh.table_path(&table).unwrap_or_else(|_| PathBuf::from(url.as_str()));
@@ -990,6 +1023,9 @@ fn lakehouse_sink(sc: &StepCtx, df: DataFrame) -> R<SinkPlan> {
         keys: cfg.keys,
         partition_by: cfg.partition_by,
         add_columns: cfg.on_schema_change == OnSchemaChange::AddColumns,
+        track: cfg.track,
+        close_missing: cfg.close_missing,
+        delete_when: cfg.delete_when.map(|d| sc.params.substitute_sql(&d)).transpose()?,
         ctx: sc.ctx.clone(),
     };
     Ok(SinkPlan {
@@ -1148,4 +1184,38 @@ fn postgres_sink(sc: &StepCtx, df: DataFrame) -> R<SinkPlan> {
         run_id: sc.run_id.to_string(),
         staged: Some(staged(sc, &df_schema, Box::new(pg))),
     })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PostgresCdc {
+    /// `schema.table` (default schema `public`).
+    table: String,
+    /// Replication slot owned by this step: advancing it consumes the changes of every table.
+    slot: String,
+    /// Create the slot on the first run.
+    #[serde(default = "yes")]
+    create_slot: bool,
+}
+
+async fn postgres_cdc(sc: &StepCtx<'_>) -> R<DataFrame> {
+    let cfg: PostgresCdc = config(sc.step)?;
+    if !cfg.slot.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') || cfg.slot.is_empty() {
+        return Err("slot names use lowercase letters, digits and `_`".into());
+    }
+    let (_, url) = connection_url(sc, "postgres")?;
+    // Only runs create slots: a slot keeps WAL on the server until it is consumed.
+    let running = sc.shared.is_some();
+    let (table, upto) =
+        crate::cdc::CdcTable::open(url.clone(), cfg.slot.clone(), &cfg.table, running && cfg.create_slot)
+            .await
+            .map_err(|e| e.to_string())?;
+    if let (true, Some(upto)) = (running, upto) {
+        sc.after_commit.lock().expect("not poisoned").push(std::sync::Arc::new(crate::cdc::AdvanceSlot {
+            url,
+            slot: cfg.slot,
+            upto,
+        }));
+    }
+    sc.ctx.read_table(std::sync::Arc::new(table)).map_err(df_err)
 }

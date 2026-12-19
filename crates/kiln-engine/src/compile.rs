@@ -70,6 +70,7 @@ pub struct Compiled {
     /// Watermarks to save after a successful run, and where.
     pub(crate) state_dir: Option<PathBuf>,
     pub(crate) watermarks: IndexMap<String, crate::state::Watermark>,
+    pub(crate) after_commit: Vec<std::sync::Arc<dyn crate::sink::AfterCommit>>,
 }
 
 /// A column as shown to users: name, Arrow type, nullability.
@@ -132,6 +133,7 @@ pub async fn compile(spec: PipelineSpec, ctx: SessionContext, opts: &CompileOpti
         None => Default::default(),
     };
     let mut watermarks = IndexMap::new();
+    let after_commit = std::sync::Mutex::new(Vec::new());
 
     for &i in &graph.topo_order {
         let step = &spec.steps[i];
@@ -175,6 +177,7 @@ pub async fn compile(spec: PipelineSpec, ctx: SessionContext, opts: &CompileOpti
             connections: &opts.connections,
             watermark: state.watermarks.get(&step.id),
             data_roots: &opts.data_roots,
+            after_commit: &after_commit,
         };
         match steps::build(&sc, inputs).await {
             Ok(built) => {
@@ -230,6 +233,7 @@ pub async fn compile(spec: PipelineSpec, ctx: SessionContext, opts: &CompileOpti
         run_scratch: Some(scratch),
         state_dir: opts.state_dir.clone(),
         watermarks,
+        after_commit: after_commit.into_inner().expect("not poisoned"),
     })
 }
 

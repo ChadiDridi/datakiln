@@ -52,8 +52,9 @@ covers the core of what teams buy Snowflake or Databricks for, on their own serv
 | `transform.union` | Union inputs by column name |
 | `transform.sql` | Any SQL query over named inputs |
 | `sink.parquet`, `sink.csv`, `sink.json` | Write files: overwrite, append or error if exists; optional partitioning |
-| `source.lakehouse`, `sink.lakehouse` | Delta Lake tables: append, overwrite, merge on keys; time travel by version or time |
+| `source.lakehouse`, `sink.lakehouse` | Delta Lake tables: append, overwrite, merge on keys (with deletes), SCD type 2; time travel by version or time |
 | `source.postgres`, `sink.postgres` | PostgreSQL: table or query, incremental, parallel reads; append, overwrite, upsert |
+| `source.postgres_cdc` | Inserts, updates and deletes of a PostgreSQL table from a logical replication slot |
 
 ### Lakehouse and databases
 

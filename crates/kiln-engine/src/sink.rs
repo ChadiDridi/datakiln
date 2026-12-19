@@ -55,6 +55,12 @@ pub(crate) trait StagedSink: Send + Sync {
     async fn commit(&self, input: DataFrame) -> Result<(), EngineError>;
 }
 
+/// Work done once every sink of a run has committed (saving read positions).
+#[async_trait::async_trait]
+pub(crate) trait AfterCommit: Send + Sync {
+    async fn run(&self) -> Result<(), EngineError>;
+}
+
 pub(crate) struct Staged {
     pub sink: Box<dyn StagedSink>,
     pub dir: PathBuf,

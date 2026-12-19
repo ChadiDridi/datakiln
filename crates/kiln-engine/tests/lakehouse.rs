@@ -158,3 +158,56 @@ async fn append_suite(tmp: &Path, wh: &Warehouse) {
     let err = run(tmp, wh, &load_spec("mode: error_if_exists", ""), csv).await.unwrap_err();
     assert!(err.contains("exists"), "{err}");
 }
+
+#[tokio::test]
+async fn scd2_keeps_history() {
+    let tmp = tempfile::tempdir().unwrap();
+    let wh = local(tmp.path());
+    let spec = r#"
+apiVersion: datakiln.io/v1
+kind: Pipeline
+metadata: { name: dim }
+params:
+  input: { type: string }
+steps:
+  - { id: raw, type: source.csv, config: { path: "${input}" } }
+  - id: dim
+    type: sink.lakehouse
+    input: raw
+    config: { table: dw.customers, mode: scd2, keys: [id], close_missing: true }
+"#;
+    let tmp = tmp.path();
+    run(tmp, &wh, spec, "id,name,city\n1,ann,Paris\n2,bob,Rome\n").await.unwrap();
+    // Ann moves, Bob is unchanged, Cid arrives.
+    run(tmp, &wh, spec, "id,name,city\n1,ann,Lyon\n2,bob,Rome\n3,cid,Oslo\n").await.unwrap();
+    // Bob disappears from the snapshot.
+    run(tmp, &wh, spec, "id,name,city\n1,ann,Lyon\n3,cid,Oslo\n").await.unwrap();
+
+    let all =
+        sql(&wh, "SELECT id, city, is_current, valid_to IS NULL AS open FROM dw.customers ORDER BY id, valid_from")
+            .await;
+    assert_eq!(
+        all,
+        "\
++----+-------+------------+-------+
+| id | city  | is_current | open  |
++----+-------+------------+-------+
+| 1  | Paris | false      | false |
+| 1  | Lyon  | true       | true  |
+| 2  | Rome  | false      | false |
+| 3  | Oslo  | true       | true  |
++----+-------+------------+-------+",
+        "\n{all}"
+    );
+    // A closed version ends exactly when its successor starts.
+    let gaps = sql(
+        &wh,
+        "SELECT count(*) AS n FROM dw.customers a JOIN dw.customers b ON a.id = b.id \
+         AND a.valid_to = b.valid_from WHERE a.id = 1",
+    )
+    .await;
+    assert!(gaps.contains("| 1 "), "\n{gaps}");
+    // Re-running the same snapshot changes nothing.
+    run(tmp, &wh, spec, "id,name,city\n1,ann,Lyon\n3,cid,Oslo\n").await.unwrap();
+    assert!(sql(&wh, "SELECT count(*) AS n FROM dw.customers").await.contains("| 4 "));
+}
