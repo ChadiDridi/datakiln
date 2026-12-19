@@ -215,3 +215,37 @@ steps:
 
     c.batch_execute(&format!("DROP SCHEMA {s} CASCADE")).await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wide_decimals_are_exact_or_refused() {
+    if url().is_none() {
+        eprintln!("skipped: DATAKILN_TEST_PG_URL not set");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("n.parquet");
+    let spec = |q: &str| {
+        format!(
+            r#"
+apiVersion: datakiln.io/v1
+kind: Pipeline
+metadata: {{ name: wide }}
+steps:
+  - id: q
+    type: source.postgres
+    connection: db
+    config: {{ query: "{q}" }}
+  - {{ id: o, type: sink.parquet, input: q, config: {{ path: "{out}" }} }}
+"#,
+            out = out.display()
+        )
+    };
+    // 21 integer digits: beyond rust_decimal's 28-digit mantissa once scaled to 10 places.
+    run(tmp.path(), &spec("SELECT 12345678901234567890.5::numeric AS v UNION ALL SELECT -0.0000000001")).await.unwrap();
+    let got = parquet(&out, "SELECT CAST(v AS VARCHAR) AS v FROM t ORDER BY v").await;
+    assert!(got.contains("12345678901234567890.5000000000"), "\n{got}");
+    assert!(got.contains("-0.0000000001"), "\n{got}");
+    // An 11th decimal place cannot be stored at scale 10: refused, not rounded.
+    let err = run(tmp.path(), &spec("SELECT 0.00000000001::numeric AS v")).await.unwrap_err();
+    assert!(err.contains("decimal places"), "{err}");
+}

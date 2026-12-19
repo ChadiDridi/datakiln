@@ -84,7 +84,9 @@ when the server sends compiled pipelines to workers.
 - [x] Incremental Postgres sources: watermark on a growing column, window fixed when the
       run starts, saved only after every sink committed (`--state-dir`)
 - [ ] Incremental lakehouse and file sources
-- [ ] S3 and MinIO storage
+- [x] Lakehouse warehouse on S3 (`--warehouse s3://bucket/prefix`, tested against MinIO):
+      tables, merge, time travel, listing, SQL
+- [ ] File sources and sinks on S3; concurrent writers to one S3 table (untested)
 
 ### Phase 3: server and Studio
 

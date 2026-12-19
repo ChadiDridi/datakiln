@@ -972,8 +972,9 @@ fn lakehouse_sink(sc: &StepCtx, df: DataFrame) -> R<SinkPlan> {
     for c in cfg.keys.iter().chain(&cfg.partition_by) {
         require_column(&df, c)?;
     }
-    let target = wh.table_path(&table)?;
-    if cfg.mode == DeltaMode::ErrorIfExists && target.join("_delta_log").exists() {
+    // For remote tables, the URL stands in for a path in reports and overlap checks.
+    let target = wh.table_path(&table).unwrap_or_else(|_| PathBuf::from(url.as_str()));
+    if wh.is_local() && cfg.mode == DeltaMode::ErrorIfExists && target.join("_delta_log").exists() {
         return Err(format!("table `{table}` exists and mode is error_if_exists"));
     }
     let df_schema = std::sync::Arc::new(df.schema().as_arrow().clone());

@@ -29,9 +29,8 @@ indexmap = { version = "2", features = ["serde"] }
 tempfile = "3"
 url = "2"
 tokio-postgres = { version = "0.7", features = ["with-chrono-0_4"] }
-rust_decimal = { version = "1", features = ["db-tokio-postgres"] }
 bytes = "1"
-deltalake = { version = "1.1", default-features = false, features = ["datafusion", "rustls"] }
+deltalake = { version = "1.1", default-features = false, features = ["datafusion", "rustls", "s3"] }
 
 [profile.release]
 lto = "thin"

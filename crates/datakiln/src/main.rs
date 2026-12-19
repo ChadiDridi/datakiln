@@ -305,7 +305,7 @@ async fn real_main() -> Result<()> {
             let wh = warehouse.require()?;
             match action {
                 TableCommand::List => {
-                    for t in wh.list_tables()? {
+                    for t in wh.list_tables().await? {
                         println!("{t}");
                     }
                 }

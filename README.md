@@ -57,7 +57,9 @@ covers the core of what teams buy Snowflake or Databricks for, on their own serv
 
 ### Lakehouse and databases
 
-Tables live in a warehouse directory as Delta Lake tables named `schema.table`. Database
+Tables live in a warehouse as Delta Lake tables named `schema.table`. The warehouse is a
+local directory or an S3 location (`--warehouse s3://bucket/prefix`, credentials from the
+standard `AWS_*` variables; tested with MinIO). Database
 steps name a connection from a connections file, so specs hold no credentials:
 
 ```yaml

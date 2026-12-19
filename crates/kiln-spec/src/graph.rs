@@ -29,6 +29,13 @@ pub fn validate_graph(spec: &PipelineSpec) -> Result<ValidatedGraph, SpecError> 
     if spec.steps.is_empty() {
         diags.push(Diagnostic::global("pipeline has no steps"));
     }
+    // The name keys stored state (file names, metadata rows): no paths, no surprises.
+    if !crate::is_valid_name(&spec.metadata.name) {
+        diags.push(Diagnostic::global(format!(
+            "invalid pipeline name `{}`: use lowercase letters, digits, `_` and `-`, starting with a letter, at most 63 characters",
+            spec.metadata.name
+        )));
+    }
     for (i, step) in spec.steps.iter().enumerate() {
         if !is_valid_id(&step.id) {
             diags.push(Diagnostic::at(

@@ -156,6 +156,11 @@ impl fmt::Display for PortRef {
 }
 
 /// Step and port ids: `[a-z][a-z0-9_]{0,62}`.
+/// Pipeline names: like ids, also allowing `-`.
+pub fn is_valid_name(s: &str) -> bool {
+    !s.is_empty() && is_valid_id(&s.replace('-', "_")) && !s.ends_with('-')
+}
+
 pub fn is_valid_id(s: &str) -> bool {
     let b = s.as_bytes();
     !b.is_empty()

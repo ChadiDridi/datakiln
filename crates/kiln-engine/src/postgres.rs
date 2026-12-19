@@ -90,7 +90,6 @@ fn arrow_type(t: &Type, numeric: Option<(u8, i8)>) -> Option<DataType> {
 }
 
 /// A Postgres query exposed as a DataFusion table.
-#[derive(Debug)]
 pub(crate) struct PgTable {
     url: Arc<String>,
     /// The base query; projections, ranges and limits wrap it.
@@ -167,19 +166,22 @@ impl PgTable {
                 .map_err(pg_err)?;
             let (min, max): (Option<i64>, Option<i64>) = (row.get(0), row.get(1));
             if let (Some(min), Some(max)) = (min, max) {
-                let n = p.count.max(1) as i64;
-                let step = ((max - min) / n).max(1);
-                let mut lo = min;
-                for i in 0..n {
-                    let hi = if i == n - 1 { None } else { Some(lo + step) };
-                    ranges.push(match hi {
-                        Some(hi) => format!("{col} >= {lo} AND {col} < {hi}"),
-                        None => format!("{col} >= {lo}"),
+                // Boundaries split [min, max]; the first range is open below and the last open
+                // above, so rows outside the bounds read at compile time are not lost.
+                let n = p.count.max(1) as i128;
+                let span = max as i128 - min as i128 + 1;
+                let mut bounds: Vec<i64> = (1..n).map(|i| (min as i128 + span * i / n) as i64).collect();
+                bounds.dedup();
+                bounds.retain(|b| *b > min);
+                let mut lo: Option<i64> = None;
+                for hi in bounds.iter().map(|b| Some(*b)).chain([None]) {
+                    ranges.push(match (lo, hi) {
+                        (None, None) => "TRUE".to_string(),
+                        (None, Some(h)) => format!("{col} < {h}"),
+                        (Some(l), Some(h)) => format!("{col} >= {l} AND {col} < {h}"),
+                        (Some(l), None) => format!("{col} >= {l}"),
                     });
-                    match hi {
-                        Some(h) if h <= max => lo = h,
-                        _ => break,
-                    }
+                    lo = hi;
                 }
                 // Rows where the column is null belong to the first range.
                 if let Some(first) = ranges.first_mut() {
@@ -188,6 +190,19 @@ impl PgTable {
             }
         }
         Ok(Self { url: Arc::new(url), base, columns, schema, ranges })
+    }
+}
+
+// Manual `Debug`: the URL may hold a password and plans are printed in errors and logs.
+impl std::fmt::Debug for PgTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgTable").field("base", &self.base).field("ranges", &self.ranges).finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for PgPartition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgPartition").field("sql", &self.sql).finish_non_exhaustive()
     }
 }
 
@@ -241,7 +256,6 @@ impl TableProvider for PgTable {
     }
 }
 
-#[derive(Debug)]
 struct PgPartition {
     url: Arc<String>,
     sql: String,
@@ -348,20 +362,12 @@ fn append(
         DataType::Float32 => downcast::<Float32Builder>(b).append_option(row.try_get::<Option<f32>>(i).map_err(bad)?),
         DataType::Float64 => downcast::<Float64Builder>(b).append_option(row.try_get::<Option<f64>>(i).map_err(bad)?),
         DataType::Decimal128(p, s) => {
-            let v = row.try_get::<Option<rust_decimal::Decimal>>(i).map_err(bad)?;
-            let v = match v {
+            let v = match row.try_get::<Option<RawNumeric>>(i).map_err(bad)? {
                 None => None,
-                Some(mut d) => {
-                    d.rescale(*s as u32);
-                    let m = d.mantissa();
-                    if m.unsigned_abs() >= 10u128.pow(*p as u32) {
-                        return Err(EngineError::Other(format!(
-                            "postgres column `{}`: value {d} does not fit decimal({p}, {s})",
-                            c.name
-                        )));
-                    }
-                    Some(m)
-                }
+                Some(RawNumeric(raw)) => Some(
+                    numeric_to_i128(&raw, *p, *s)
+                        .map_err(|e| EngineError::Other(format!("postgres column `{}`: {e}", c.name)))?,
+                ),
             };
             downcast::<Decimal128Builder>(b).append_option(v)
         }
@@ -386,6 +392,54 @@ fn append(
         _ => downcast::<StringBuilder>(b).append_option(row.try_get::<Option<&str>>(i).map_err(bad)?),
     }
     Ok(())
+}
+
+/// The binary wire form of a `numeric` value.
+struct RawNumeric(Vec<u8>);
+
+impl<'a> tokio_postgres::types::FromSql<'a> for RawNumeric {
+    fn from_sql(_: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        Ok(RawNumeric(raw.to_vec()))
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::NUMERIC
+    }
+}
+
+/// Converts a binary `numeric` to the unscaled integer of `decimal(precision, scale)`.
+/// Exact or an error: never rounds, never wraps.
+pub(crate) fn numeric_to_i128(raw: &[u8], precision: u8, scale: i8) -> Result<i128, String> {
+    let word = |i: usize| -> Result<u16, String> {
+        raw.get(i..i + 2).map(|b| u16::from_be_bytes([b[0], b[1]])).ok_or_else(|| "malformed numeric".to_string())
+    };
+    let (ndigits, weight, sign) = (word(0)? as usize, word(2)? as i16 as i32, word(4)?);
+    match sign {
+        0x0000 | 0x4000 => {}
+        0xC000 => return Err("NaN does not fit a decimal".into()),
+        _ => return Err("infinity does not fit a decimal".into()),
+    }
+    let too_big = || format!("value does not fit decimal({precision}, {scale})");
+    let mut acc: i128 = 0;
+    for i in 0..ndigits {
+        let d = word(8 + 2 * i)? as i128;
+        // This base-10000 digit is worth d * 10^(4 * (weight - i)); at our scale, times 10^scale.
+        let e = 4 * (weight - i as i32) + scale as i32;
+        let part = if e >= 0 {
+            10i128.checked_pow(e as u32).and_then(|m| d.checked_mul(m)).ok_or_else(too_big)?
+        } else {
+            let div = 10i128.checked_pow((-e) as u32).unwrap_or(i128::MAX);
+            if d % div != 0 {
+                return Err(format!("value has more than {scale} decimal places; cast it in the query"));
+            }
+            d / div
+        };
+        acc = acc.checked_add(part).ok_or_else(too_big)?;
+    }
+    if acc >= 10i128.pow(precision as u32) {
+        return Err(too_big());
+    }
+    Ok(if sign == 0x4000 { -acc } else { acc })
 }
 
 fn finish(schema: &SchemaRef, builders: &mut [Box<dyn ArrayBuilder>], rows: usize) -> DfResult<RecordBatch> {
@@ -508,4 +562,46 @@ impl crate::sink::StagedSink for PgSink {
 /// `> watermark` condition for incremental reads.
 pub(crate) fn after(column: &str, watermark: &str) -> String {
     format!("{} > {}", quote_ident(column), quote_literal(watermark))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn numeric(weight: i16, neg: bool, digits: &[u16]) -> Vec<u8> {
+        let mut v = Vec::new();
+        for w in [digits.len() as u16, weight as u16, if neg { 0x4000 } else { 0 }, 0] {
+            v.extend(w.to_be_bytes());
+        }
+        digits.iter().for_each(|d| v.extend(d.to_be_bytes()));
+        v
+    }
+
+    #[test]
+    fn numeric_decoding() {
+        // 12345678901234567890.5 = 1234|5678|9012|3456|7890 . 5000
+        let big = numeric(4, false, &[1234, 5678, 9012, 3456, 7890, 5000]);
+        assert_eq!(numeric_to_i128(&big, 38, 10).unwrap(), 123456789012345678905000000000);
+        assert_eq!(numeric_to_i128(&big, 38, 1).unwrap(), 123456789012345678905);
+        assert!(numeric_to_i128(&big, 38, 0).unwrap_err().contains("decimal places"));
+        assert!(numeric_to_i128(&big, 20, 1).unwrap_err().contains("does not fit"));
+        // -0.01
+        assert_eq!(numeric_to_i128(&numeric(-1, true, &[100]), 12, 2).unwrap(), -1);
+        assert_eq!(numeric_to_i128(&numeric(0, false, &[]), 12, 2).unwrap(), 0);
+        assert!(numeric_to_i128(&[0, 0, 0, 0, 0xC0, 0, 0, 0], 10, 0).is_err());
+    }
+
+    #[test]
+    fn debug_hides_url() {
+        let schema = Arc::new(Schema::empty());
+        let t = PgTable {
+            url: Arc::new("postgres://u:s3cret@h/db".into()),
+            base: "SELECT 1".into(),
+            columns: vec![],
+            schema: schema.clone(),
+            ranges: vec![],
+        };
+        let p = PgPartition { url: t.url.clone(), sql: "COPY".into(), columns: vec![], schema };
+        assert!(!format!("{t:?}{p:?}").contains("s3cret"));
+    }
 }

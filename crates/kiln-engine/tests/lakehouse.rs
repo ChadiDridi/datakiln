@@ -53,18 +53,51 @@ async fn sql(wh: &Warehouse, q: &str) -> String {
     pretty_format_batches(&ctx.sql(q).await.unwrap().collect().await.unwrap()).unwrap().to_string()
 }
 
+fn local(tmp: &Path) -> Warehouse {
+    Warehouse::new(&tmp.join("wh").to_string_lossy()).unwrap()
+}
+
+/// A fresh prefix under `DATAKILN_TEST_S3_WAREHOUSE` (e.g. `s3://bucket/tests`), with the
+/// `AWS_*` variables set for the server (MinIO: `AWS_ENDPOINT_URL`, `AWS_ALLOW_HTTP=true`).
+fn s3(tag: &str) -> Option<Warehouse> {
+    let base = std::env::var("DATAKILN_TEST_S3_WAREHOUSE").ok()?;
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    Some(Warehouse::new(&format!("{}/{tag}-{nanos}", base.trim_end_matches('/'))).unwrap())
+}
+
 #[tokio::test]
 async fn merge_time_travel_and_atomicity() {
     let tmp = tempfile::tempdir().unwrap();
-    let wh = Warehouse::new(&tmp.path().join("wh").to_string_lossy()).unwrap();
+    merge_suite(tmp.path(), &local(tmp.path())).await;
+}
+
+#[tokio::test]
+async fn append_and_overwrite() {
+    let tmp = tempfile::tempdir().unwrap();
+    append_suite(tmp.path(), &local(tmp.path())).await;
+}
+
+#[tokio::test]
+async fn s3_warehouse() {
+    let (Some(a), Some(b)) = (s3("merge"), s3("append")) else {
+        eprintln!("skipped: DATAKILN_TEST_S3_WAREHOUSE not set");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    merge_suite(tmp.path(), &a).await;
+    append_suite(tmp.path(), &b).await;
+}
+
+async fn merge_suite(dir: &Path, wh: &Warehouse) {
+    let tmp = dir;
     let merge = load_spec("mode: merge, keys: [order_id]", "");
 
-    run(tmp.path(), &wh, &merge, "order_id,amount,status\n1,10.00,new\n2,20.00,new\n3,30.00,new\n").await.unwrap();
+    run(tmp, wh, &merge, "order_id,amount,status\n1,10.00,new\n2,20.00,new\n3,30.00,new\n").await.unwrap();
     // Order 2 changes, order 4 is new.
-    run(tmp.path(), &wh, &merge, "order_id,amount,status\n2,25.00,paid\n4,40.00,new\n").await.unwrap();
+    run(tmp, wh, &merge, "order_id,amount,status\n2,25.00,paid\n4,40.00,new\n").await.unwrap();
 
-    assert_eq!(wh.list_tables().unwrap(), ["sales.orders"]);
-    let now = sql(&wh, "SELECT order_id, amount, status FROM sales.orders ORDER BY order_id").await;
+    assert_eq!(wh.list_tables().await.unwrap(), ["sales.orders"]);
+    let now = sql(wh, "SELECT order_id, amount, status FROM sales.orders ORDER BY order_id").await;
     assert_eq!(
         now,
         "\
@@ -95,8 +128,8 @@ steps:
     config: { aggregates: { n: count(*), total: sum(amount) } }
   - { id: snap, type: sink.lakehouse, input: total, config: { table: sales.v0_totals, mode: overwrite } }
 "#;
-    run(tmp.path(), &wh, back, "unused\n").await.unwrap();
-    let v0 = sql(&wh, "SELECT n, total FROM sales.v0_totals").await;
+    run(tmp, wh, back, "unused\n").await.unwrap();
+    let v0 = sql(wh, "SELECT n, total FROM sales.v0_totals").await;
     assert!(v0.contains("| 3 | 60.00 |"), "\n{v0}");
 
     // A run where another sink fails commits nothing to the table.
@@ -108,23 +141,20 @@ steps:
     config: { columns: { status: int64 } }
   - { id: strict_out, type: sink.parquet, input: strict, config: { path: strict } }"#,
     );
-    let err = run(tmp.path(), &wh, &with_failure, "order_id,amount,status\n5,50.00,new\n").await.unwrap_err();
+    let err = run(tmp, wh, &with_failure, "order_id,amount,status\n5,50.00,new\n").await.unwrap_err();
     assert!(err.contains("rejected"), "{err}");
-    let n = sql(&wh, "SELECT count(*) AS n FROM sales.orders").await;
+    let n = sql(wh, "SELECT count(*) AS n FROM sales.orders").await;
     assert!(n.contains("| 4 "), "failed run must not change the table:\n{n}");
     assert_eq!(wh.history("sales.orders", 10).await.unwrap().len(), 2);
 }
 
-#[tokio::test]
-async fn append_and_overwrite() {
-    let tmp = tempfile::tempdir().unwrap();
-    let wh = Warehouse::new(&tmp.path().join("wh").to_string_lossy()).unwrap();
+async fn append_suite(tmp: &Path, wh: &Warehouse) {
     let csv = "order_id,amount,status\n1,1.00,a\n2,2.00,b\n";
-    run(tmp.path(), &wh, &load_spec("mode: append", ""), csv).await.unwrap();
-    run(tmp.path(), &wh, &load_spec("mode: append", ""), csv).await.unwrap();
-    assert!(sql(&wh, "SELECT count(*) AS n FROM sales.orders").await.contains("| 4 "));
-    run(tmp.path(), &wh, &load_spec("mode: overwrite", ""), csv).await.unwrap();
-    assert!(sql(&wh, "SELECT count(*) AS n FROM sales.orders").await.contains("| 2 "));
-    let err = run(tmp.path(), &wh, &load_spec("mode: error_if_exists", ""), csv).await.unwrap_err();
+    run(tmp, wh, &load_spec("mode: append", ""), csv).await.unwrap();
+    run(tmp, wh, &load_spec("mode: append", ""), csv).await.unwrap();
+    assert!(sql(wh, "SELECT count(*) AS n FROM sales.orders").await.contains("| 4 "));
+    run(tmp, wh, &load_spec("mode: overwrite", ""), csv).await.unwrap();
+    assert!(sql(wh, "SELECT count(*) AS n FROM sales.orders").await.contains("| 2 "));
+    let err = run(tmp, wh, &load_spec("mode: error_if_exists", ""), csv).await.unwrap_err();
     assert!(err.contains("exists"), "{err}");
 }

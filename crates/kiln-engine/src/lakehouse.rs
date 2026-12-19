@@ -23,7 +23,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use url::Url;
 
-/// Where managed tables live: a local directory (or, later, an object store URL).
+/// Where managed tables live: a local directory or an S3 location (`s3://bucket/prefix`).
+///
+/// S3 credentials and endpoint come from the usual environment variables
+/// (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `AWS_ENDPOINT_URL`; for
+/// MinIO over plain HTTP also `AWS_ALLOW_HTTP=true`). Commit safety with several writers
+/// to one table relies on deltalake's S3 log store; only single-writer use is tested.
 #[derive(Debug, Clone)]
 pub struct Warehouse {
     root: Url,
@@ -34,12 +39,19 @@ fn delta_err(e: deltalake::DeltaTableError) -> EngineError {
 }
 
 impl Warehouse {
-    /// Opens a warehouse at a local directory, created if missing.
+    /// Opens a warehouse at a local directory (created if missing) or an `s3://` URL.
     pub fn new(location: &str) -> Result<Self, EngineError> {
-        if location.contains("://") {
-            return Err(EngineError::Other(format!(
-                "warehouse `{location}`: only local directories are supported in this release"
-            )));
+        if let Some((scheme, _)) = location.split_once("://") {
+            if scheme != "s3" && scheme != "s3a" {
+                return Err(EngineError::Other(format!(
+                    "warehouse `{location}`: use a local directory or s3://bucket/prefix"
+                )));
+            }
+            static S3: std::sync::Once = std::sync::Once::new();
+            S3.call_once(|| deltalake::aws::register_handlers(None));
+            let root = Url::parse(&format!("{}/", location.trim_end_matches('/')))
+                .map_err(|e| EngineError::Other(format!("warehouse `{location}`: {e}")))?;
+            return Ok(Self { root });
         }
         std::fs::create_dir_all(location).map_err(|e| EngineError::io(format!("create warehouse {location}"), e))?;
         let abs =
@@ -51,6 +63,10 @@ impl Warehouse {
 
     pub fn root(&self) -> &Url {
         &self.root
+    }
+
+    pub fn is_local(&self) -> bool {
+        self.root.scheme() == "file"
     }
 
     /// Splits and checks `schema.table`.
@@ -75,8 +91,9 @@ impl Warehouse {
     /// Opens a table, optionally at an earlier version or time (RFC 3339).
     pub async fn open(&self, name: &str, version: Option<i64>, as_of: Option<&str>) -> Result<DeltaTable, EngineError> {
         let url = self.table_url(name).map_err(EngineError::Other)?;
-        if !self.table_path(name).map(|p| p.join("_delta_log").exists()).unwrap_or(false) {
-            return Err(EngineError::Other(format!("table `{name}` does not exist")));
+        let missing = || EngineError::Other(format!("table `{name}` does not exist"));
+        if self.is_local() && !self.table_path(name).map(|p| p.join("_delta_log").exists()).unwrap_or(false) {
+            return Err(missing());
         }
         let mut b = DeltaTableBuilder::from_url(url).map_err(delta_err)?;
         if let Some(v) = version {
@@ -85,11 +102,17 @@ impl Warehouse {
         if let Some(ts) = as_of {
             b = b.with_datestring(ts).map_err(delta_err)?;
         }
-        b.load().await.map_err(delta_err)
+        b.load().await.map_err(|e| match e {
+            deltalake::DeltaTableError::NotATable(_) => missing(),
+            e => delta_err(e),
+        })
     }
 
     /// Lists `schema.table` names, sorted.
-    pub fn list_tables(&self) -> Result<Vec<String>, EngineError> {
+    pub async fn list_tables(&self) -> Result<Vec<String>, EngineError> {
+        if !self.is_local() {
+            return self.list_remote().await;
+        }
         let root = self.root.to_file_path().map_err(|_| EngineError::Other("warehouse is not local".into()))?;
         let mut out = Vec::new();
         let read =
@@ -112,10 +135,41 @@ impl Warehouse {
         Ok(out)
     }
 
+    async fn list_remote(&self) -> Result<Vec<String>, EngineError> {
+        use deltalake::{ObjectStore, Path};
+        let store = DeltaTableBuilder::from_url(self.root.clone())
+            .map_err(delta_err)?
+            .build_storage()
+            .map_err(delta_err)?
+            .object_store(None);
+        let list = |p: Option<Path>| {
+            let store = store.clone();
+            async move {
+                store
+                    .list_with_delimiter(p.as_ref())
+                    .await
+                    .map_err(|e| EngineError::Other(format!("list warehouse: {e}")))
+            }
+        };
+        let mut out = Vec::new();
+        for schema in list(None).await?.common_prefixes {
+            let Some(s) = schema.filename().map(str::to_string) else { continue };
+            for table in list(Some(schema.clone())).await?.common_prefixes {
+                let Some(t) = table.filename().map(str::to_string) else { continue };
+                let log = list(Some(table.clone().join("_delta_log"))).await?;
+                if !log.objects.is_empty() && Self::parse_name(&format!("{s}.{t}")).is_ok() {
+                    out.push(format!("{s}.{t}"));
+                }
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
     /// Registers every table so SQL can read it as `schema.table`.
     pub async fn register_all(&self, ctx: &SessionContext) -> Result<(), EngineError> {
         let catalog = ctx.catalog("datafusion").ok_or_else(|| EngineError::Other("no default catalog".into()))?;
-        for name in self.list_tables()? {
+        for name in self.list_tables().await? {
             let (schema, table) = Self::parse_name(&name).map_err(EngineError::Other)?;
             if catalog.schema(&schema).is_none() {
                 catalog.register_schema(&schema, Arc::new(MemorySchemaProvider::new()))?;
