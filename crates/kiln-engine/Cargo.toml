@@ -20,6 +20,9 @@ futures.workspace = true
 async-trait.workspace = true
 deltalake.workspace = true
 url.workspace = true
+tokio-postgres.workspace = true
+rust_decimal.workspace = true
+bytes.workspace = true
 indexmap.workspace = true
 
 [dev-dependencies]

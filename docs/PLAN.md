@@ -75,9 +75,15 @@ when the server sends compiled pipelines to workers.
       at the same version)
 - [x] SQL over all lakehouse tables (`datakiln sql --warehouse`), `datakiln table list,
       history, optimize, vacuum`
-- [ ] Postgres source and sink (binary COPY), MySQL source and sink
-- [ ] Named connections with secrets from environment variables
-- [ ] Incremental loads with watermarks stored between runs
+- [x] Postgres source (binary `COPY` decoded into Arrow, projection and limit pushed into
+      the query, parallel range-partitioned reads) and sink (append, overwrite, merge with
+      `INSERT ... ON CONFLICT`, one transaction per run; tested: a failed overwrite leaves
+      the table unchanged). Tested against Postgres 16 in CI
+- [ ] Postgres TLS (connections are plain TCP for now), MySQL source and sink
+- [x] Named connections file (`--connections`) with secrets from `${env.NAME}`
+- [x] Incremental Postgres sources: watermark on a growing column, window fixed when the
+      run starts, saved only after every sink committed (`--state-dir`)
+- [ ] Incremental lakehouse and file sources
 - [ ] S3 and MinIO storage
 
 ### Phase 3: server and Studio

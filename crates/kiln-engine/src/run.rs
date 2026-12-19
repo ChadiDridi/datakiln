@@ -71,6 +71,11 @@ impl Compiled {
                 return Err(e);
             }
         }
+        if let Some(dir) = &self.state_dir
+            && !self.watermarks.is_empty()
+        {
+            crate::state::save(dir, &self.spec.metadata.name, &self.watermarks)?;
+        }
         Ok(RunReport {
             pipeline: self.spec.metadata.name.clone(),
             run_id: self.run_id.clone(),

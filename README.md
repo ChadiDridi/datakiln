@@ -52,6 +52,44 @@ covers the core of what teams buy Snowflake or Databricks for, on their own serv
 | `transform.union` | Union inputs by column name |
 | `transform.sql` | Any SQL query over named inputs |
 | `sink.parquet`, `sink.csv`, `sink.json` | Write files: overwrite, append or error if exists; optional partitioning |
+| `source.lakehouse`, `sink.lakehouse` | Delta Lake tables: append, overwrite, merge on keys; time travel by version or time |
+| `source.postgres`, `sink.postgres` | PostgreSQL: table or query, incremental, parallel reads; append, overwrite, upsert |
+
+### Lakehouse and databases
+
+Tables live in a warehouse directory as Delta Lake tables named `schema.table`. Database
+steps name a connection from a connections file, so specs hold no credentials:
+
+```yaml
+# connections.yaml
+connections:
+  crm: { type: postgres, url: "postgres://etl:${env.CRM_PASSWORD}@db:5432/crm" }
+```
+
+```yaml
+  - id: orders
+    type: source.postgres
+    connection: crm
+    config:
+      table: public.orders
+      incremental: { column: updated_at }      # only rows newer than the last run
+      partition: { column: id, count: 8 }      # 8 parallel range reads
+  - id: lake
+    type: sink.lakehouse
+    input: orders
+    config: { table: sales.orders, mode: merge, keys: [id] }
+```
+
+```sh
+datakiln run pipeline.yaml --connections connections.yaml --warehouse ./wh
+datakiln sql "SELECT count(*) FROM sales.orders" --warehouse ./wh
+datakiln table history sales.orders --warehouse ./wh
+```
+
+Incremental sources read the window between the saved watermark and the column's maximum
+when the run starts, and save the new watermark only after every sink has committed, in
+`.datakiln/state` next to the spec (`--state-dir` to change). Postgres connections do not
+use TLS yet.
 
 ## Quick start
 

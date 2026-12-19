@@ -4,9 +4,11 @@
 //! document. This crate parses specs, resolves parameters and validates the graph. It knows
 //! nothing about step semantics: the engine owns the step registry and per-step config.
 
+mod connections;
 mod graph;
 mod params;
 
+pub use connections::{ConnectionSpec, Connections};
 pub use graph::{ValidatedGraph, validate_graph};
 pub use params::{ParamValue, Params, resolve_params};
 
@@ -72,6 +74,9 @@ pub struct StepSpec {
     pub step_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Name of a connection (database, broker) defined outside the spec.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<String>,
     /// Shorthand for `inputs: { in: <ref> }`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<String>,
@@ -267,6 +272,7 @@ steps:
             id: "u".into(),
             step_type: "transform.union".into(),
             description: None,
+            connection: None,
             input: None,
             inputs: Some(Inputs::List(vec!["a".into(), "b.out".into()])),
             config: serde_json::Value::Null,

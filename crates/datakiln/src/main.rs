@@ -135,6 +135,24 @@ struct ParamArgs {
     /// Pipeline parameter, `name=value`. Repeatable.
     #[arg(short = 'p', long = "param", value_name = "NAME=VALUE")]
     params: Vec<String>,
+    /// Connections file (YAML) for database steps; secrets as `${env.NAME}`.
+    #[arg(long, env = "DATAKILN_CONNECTIONS", value_name = "FILE")]
+    connections: Option<PathBuf>,
+    /// Where incremental sources keep watermarks [default: `.datakiln/state` next to the spec].
+    #[arg(long, env = "DATAKILN_STATE_DIR", value_name = "DIR")]
+    state_dir: Option<PathBuf>,
+}
+
+impl ParamArgs {
+    fn connections(&self) -> Result<kiln_spec::Connections> {
+        match &self.connections {
+            None => Ok(Default::default()),
+            Some(p) => {
+                let text = std::fs::read_to_string(p).with_context(|| format!("read {}", p.display()))?;
+                kiln_spec::Connections::from_yaml(&text).map_err(|e| anyhow!("{}: {e}", p.display()))
+            }
+        }
+    }
 }
 
 #[derive(Args)]
@@ -196,11 +214,13 @@ async fn load(
     let base_dir =
         spec_path.parent().map(Path::to_path_buf).filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| ".".into());
     let opts = CompileOptions {
-        base_dir,
         params: parse_kv(&params.params, "parameter")?,
         share,
         scratch_dir: engine.scratch_dir.clone(),
         warehouse: wh.open()?,
+        connections: params.connections()?,
+        state_dir: Some(params.state_dir.clone().unwrap_or_else(|| base_dir.join(".datakiln").join("state"))),
+        base_dir,
         ..Default::default()
     };
     let compiled = compile(spec, new_session(engine)?, &opts).await?;

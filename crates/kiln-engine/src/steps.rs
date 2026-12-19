@@ -35,6 +35,8 @@ pub(crate) const STEP_TYPES: &[(&str, &str)] = &[
     ("sink.json", "Write newline-delimited JSON files"),
     ("source.lakehouse", "Read a lakehouse (Delta) table, optionally at a version or time"),
     ("sink.lakehouse", "Write a lakehouse (Delta) table: append, overwrite, merge on keys"),
+    ("source.postgres", "Read a PostgreSQL table or query, optionally incremental or partitioned"),
+    ("sink.postgres", "Write a PostgreSQL table: append, overwrite, merge (upsert) on keys"),
 ];
 
 pub(crate) struct StepCtx<'a> {
@@ -50,6 +52,9 @@ pub(crate) struct StepCtx<'a> {
     pub warehouse: Option<&'a crate::lakehouse::Warehouse>,
     /// The run's scratch directory (staging for lakehouse sinks).
     pub scratch: &'a Path,
+    pub connections: &'a kiln_spec::Connections,
+    /// The saved watermark of this step, for incremental sources.
+    pub watermark: Option<&'a crate::state::Watermark>,
 }
 
 pub(crate) struct Built {
@@ -57,6 +62,8 @@ pub(crate) struct Built {
     pub sink: Option<SinkPlan>,
     /// For sources, the path read; sinks must not overwrite it.
     pub source_path: Option<PathBuf>,
+    /// For incremental sources, the watermark to save once the run has committed.
+    pub watermark: Option<crate::state::Watermark>,
 }
 
 type R<T> = Result<T, String>;
@@ -72,7 +79,7 @@ fn config<T: DeserializeOwned>(step: &StepSpec) -> R<T> {
 }
 
 fn out(df: DataFrame) -> Built {
-    Built { outputs: vec![("out".into(), df)], sink: None, source_path: None }
+    Built { outputs: vec![("out".into(), df)], sink: None, source_path: None, watermark: None }
 }
 
 fn columns(df: &DataFrame) -> Vec<String> {
@@ -120,7 +127,17 @@ pub(crate) async fn build(sc: &StepCtx<'_>, mut inputs: IndexMap<String, DataFra
     if t == "sink.lakehouse" {
         expect_inputs(&inputs, &["in"])?;
         let df = inputs.shift_remove("in").expect("checked");
-        return Ok(Built { outputs: vec![], sink: Some(lakehouse_sink(sc, df)?), source_path: None });
+        return Ok(Built { outputs: vec![], sink: Some(lakehouse_sink(sc, df)?), source_path: None, watermark: None });
+    }
+    if t == "source.postgres" {
+        expect_inputs(&inputs, &[])?;
+        let (df, watermark) = postgres_source(sc).await?;
+        return Ok(Built { watermark, ..out(df) });
+    }
+    if t == "sink.postgres" {
+        expect_inputs(&inputs, &["in"])?;
+        let df = inputs.shift_remove("in").expect("checked");
+        return Ok(Built { outputs: vec![], sink: Some(postgres_sink(sc, df)?), source_path: None, watermark: None });
     }
     if t.starts_with("source.") {
         expect_inputs(&inputs, &[])?;
@@ -132,7 +149,7 @@ pub(crate) async fn build(sc: &StepCtx<'_>, mut inputs: IndexMap<String, DataFra
     if let Some(format) = t.strip_prefix("sink.") {
         expect_inputs(&inputs, &["in"])?;
         let df = inputs.shift_remove("in").expect("checked");
-        return Ok(Built { outputs: vec![], sink: Some(sink(sc, format, df)?), source_path: None });
+        return Ok(Built { outputs: vec![], sink: Some(sink(sc, format, df)?), source_path: None, watermark: None });
     }
     match t {
         "transform.union" => return union(sc, inputs),
@@ -311,7 +328,7 @@ fn sink(sc: &StepCtx, format: &str, df: DataFrame) -> R<SinkPlan> {
         csv_header: cfg.has_header,
         csv_delimiter: delimiter as u8,
         run_id: sc.run_id.to_string(),
-        delta: None,
+        staged: None,
     })
 }
 
@@ -666,7 +683,7 @@ fn route(
             vec![("out".to_string(), base.filter(check).and_then(|d| d.select(out_cols)).map_err(df_err)?)]
         }
     };
-    Ok(Built { outputs, sink: None, source_path: None })
+    Ok(Built { outputs, sink: None, source_path: None, watermark: None })
 }
 
 fn combine_messages(msgs: Vec<Expr>) -> Expr {
@@ -959,6 +976,7 @@ fn lakehouse_sink(sc: &StepCtx, df: DataFrame) -> R<SinkPlan> {
     if cfg.mode == DeltaMode::ErrorIfExists && target.join("_delta_log").exists() {
         return Err(format!("table `{table}` exists and mode is error_if_exists"));
     }
+    let df_schema = std::sync::Arc::new(df.schema().as_arrow().clone());
     let delta = DeltaSink {
         table: table.clone(),
         url,
@@ -967,7 +985,6 @@ fn lakehouse_sink(sc: &StepCtx, df: DataFrame) -> R<SinkPlan> {
         partition_by: cfg.partition_by,
         add_columns: cfg.on_schema_change == OnSchemaChange::AddColumns,
         ctx: sc.ctx.clone(),
-        schema: std::sync::Arc::new(df.schema().as_arrow().clone()),
     };
     Ok(SinkPlan {
         step: sc.step.id.clone(),
@@ -980,6 +997,149 @@ fn lakehouse_sink(sc: &StepCtx, df: DataFrame) -> R<SinkPlan> {
         csv_header: false,
         csv_delimiter: b',',
         run_id: sc.run_id.to_string(),
-        delta: Some((delta, sc.scratch.join(format!("sink-{}", sc.step.id)))),
+        staged: Some(staged(sc, &df_schema, Box::new(delta))),
+    })
+}
+
+fn staged(
+    sc: &StepCtx,
+    schema: &datafusion::arrow::datatypes::SchemaRef,
+    sink: Box<dyn crate::sink::StagedSink>,
+) -> crate::sink::Staged {
+    crate::sink::Staged {
+        sink,
+        dir: sc.scratch.join(format!("sink-{}", sc.step.id)),
+        schema: schema.clone(),
+        ctx: sc.ctx.clone(),
+    }
+}
+
+// ---------------------------------------------------------------- postgres
+
+fn connection_url(sc: &StepCtx, kind: &str) -> R<(String, String)> {
+    let name = sc.step.connection.as_deref().ok_or_else(|| format!("this step needs `connection: <name>` ({kind})"))?;
+    let conn = sc.connections.connections.get(name).ok_or_else(|| {
+        let known: Vec<&str> = sc.connections.connections.keys().map(String::as_str).collect();
+        if known.is_empty() {
+            format!("unknown connection `{name}`: no connections file loaded (pass --connections <file>)")
+        } else {
+            format!("unknown connection `{name}`; known: {}", known.join(", "))
+        }
+    })?;
+    if conn.kind != kind {
+        return Err(format!("connection `{name}` has type `{}`, this step needs `{kind}`", conn.kind));
+    }
+    Ok((name.to_string(), conn.resolved_url().map_err(|e| format!("connection `{name}`: {e}"))?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Incremental {
+    /// A column that grows with new rows: an id, or a modification time.
+    column: String,
+    /// Lower bound (exclusive) for the first run.
+    #[serde(default)]
+    initial: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PostgresSource {
+    #[serde(default)]
+    table: Option<String>,
+    /// A `SELECT` statement; parameters are substituted as SQL literals.
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    incremental: Option<Incremental>,
+    #[serde(default)]
+    partition: Option<crate::postgres::Partitioning>,
+}
+
+async fn postgres_source(sc: &StepCtx<'_>) -> R<(DataFrame, Option<crate::state::Watermark>)> {
+    use crate::postgres::{PgTable, after, quote_ident};
+    let cfg: PostgresSource = config(sc.step)?;
+    let (_, url) = connection_url(sc, "postgres")?;
+    let table = cfg.table.as_deref().map(|t| sc.params.substitute_text(t)).transpose()?;
+    let mut base = match (&table, &cfg.query) {
+        (Some(t), None) => format!("SELECT * FROM {}", quote_ident(t)),
+        (None, Some(q)) => sc.params.substitute_sql(q)?.trim().trim_end_matches(';').to_string(),
+        _ => return Err("set exactly one of `table` or `query`".into()),
+    };
+    let mut watermark = None;
+    if let Some(inc) = &cfg.incremental {
+        // Read the window (saved, upper]: `upper` is fixed now, so rows arriving during the
+        // run are left for the next one, and the saved value is exactly what was read.
+        let client = crate::postgres::connect(&url).await.map_err(|e| e.to_string())?;
+        let col = quote_ident(&inc.column);
+        let lower = match sc.watermark {
+            Some(w) if w.column == inc.column => Some(w.value.clone()),
+            _ => inc.initial.as_ref().map(|v| sc.params.substitute_text(v)).transpose()?,
+        };
+        let lower_sql = lower.as_ref().map(|l| format!(" WHERE {}", after(&inc.column, l))).unwrap_or_default();
+        let row = client
+            .query_one(&format!("SELECT max({col})::text FROM ({base}) AS q{lower_sql}"), &[])
+            .await
+            .map_err(|e| format!("incremental: {e}"))?;
+        let upper: Option<String> = row.get(0);
+        let mut conds = Vec::new();
+        conds.extend(lower.as_ref().map(|l| after(&inc.column, l)));
+        match &upper {
+            Some(u) => {
+                conds.push(format!("{col} <= {}", crate::postgres::quote_literal(u)));
+                watermark = Some(crate::state::Watermark { column: inc.column.clone(), value: u.clone() });
+            }
+            // No new rows: read nothing, keep the saved watermark.
+            None => conds.push("false".into()),
+        }
+        base = format!("SELECT * FROM ({base}) AS q WHERE {}", conds.join(" AND "));
+    }
+    let provider =
+        PgTable::open(url, base, table.as_deref(), cfg.partition.clone()).await.map_err(|e| e.to_string())?;
+    let df = sc.ctx.read_table(std::sync::Arc::new(provider)).map_err(df_err)?;
+    Ok((df, watermark))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PostgresSink {
+    table: String,
+    #[serde(default)]
+    mode: crate::postgres::PgMode,
+    #[serde(default)]
+    keys: Vec<String>,
+    /// Create the table from the input schema when it does not exist.
+    #[serde(default = "yes")]
+    create_table: bool,
+}
+
+fn postgres_sink(sc: &StepCtx, df: DataFrame) -> R<SinkPlan> {
+    use crate::postgres::{PgMode, PgSink};
+    let cfg: PostgresSink = config(sc.step)?;
+    let (conn, url) = connection_url(sc, "postgres")?;
+    let table = sc.params.substitute_text(&cfg.table)?;
+    match (cfg.mode, cfg.keys.is_empty()) {
+        (PgMode::Merge, true) => return Err("mode: merge needs `keys`".into()),
+        (m, false) if m != PgMode::Merge => return Err("`keys` only applies to mode: merge".into()),
+        _ => {}
+    }
+    for c in &cfg.keys {
+        require_column(&df, c)?;
+    }
+    let df_schema = std::sync::Arc::new(df.schema().as_arrow().clone());
+    let pg = PgSink { url, table: table.clone(), mode: cfg.mode, keys: cfg.keys, create_table: cfg.create_table };
+    Ok(SinkPlan {
+        step: sc.step.id.clone(),
+        df,
+        format: FileFormat::Parquet,
+        // Not a file: names the table in reports and in the overlap check between sinks.
+        target: PathBuf::from(format!("postgres:/{conn}/{table}")),
+        mode: WriteMode::Append,
+        partition_by: vec![],
+        single_file: false,
+        csv_header: false,
+        csv_delimiter: b',',
+        run_id: sc.run_id.to_string(),
+        staged: Some(staged(sc, &df_schema, Box::new(pg))),
     })
 }

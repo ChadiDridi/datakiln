@@ -9,8 +9,6 @@
 //! (append, overwrite or merge) in one Delta transaction.
 
 use crate::EngineError;
-use crate::shared::{open_spill, spill};
-use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::{MemorySchemaProvider, Session};
 use datafusion::common::{Column, TableReference};
 use datafusion::logical_expr::Expr;
@@ -189,18 +187,12 @@ pub(crate) struct DeltaSink {
     /// Add new input columns to the table instead of failing.
     pub add_columns: bool,
     pub ctx: SessionContext,
-    pub schema: SchemaRef,
 }
 
-impl DeltaSink {
-    /// Spills the input to `staging`; nothing is visible in the table yet.
-    pub async fn prepare(&self, df: DataFrame, staging: &std::path::Path) -> Result<u64, EngineError> {
-        Ok(spill(df, staging, self.schema.clone()).await?)
-    }
-
+#[async_trait::async_trait]
+impl crate::sink::StagedSink for DeltaSink {
     /// Writes the staged rows to the table in one Delta commit.
-    pub async fn commit(&self, staging: &std::path::Path) -> Result<(), EngineError> {
-        let input = self.ctx.read_table(open_spill(staging, self.schema.clone())?)?;
+    async fn commit(&self, input: DataFrame) -> Result<(), EngineError> {
         if let Ok(p) = self.url.to_file_path() {
             std::fs::create_dir_all(&p).map_err(|e| EngineError::io(format!("create {}", p.display()), e))?;
         }
@@ -223,7 +215,7 @@ impl DeltaSink {
                 .map(|k| target(k).eq(source(k)))
                 .reduce(Expr::and)
                 .ok_or_else(|| EngineError::Other("merge needs `keys`".into()))?;
-            let columns: Vec<String> = self.schema.fields().iter().map(|f| f.name().clone()).collect();
+            let columns: Vec<String> = input.schema().fields().iter().map(|f| f.name().clone()).collect();
             let updates = columns.clone();
             table
                 .merge(input, predicate)

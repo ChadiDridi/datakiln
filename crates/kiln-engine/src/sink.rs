@@ -44,8 +44,22 @@ pub(crate) struct SinkPlan {
     pub csv_header: bool,
     pub csv_delimiter: u8,
     pub run_id: String,
-    /// Set for lakehouse sinks: the Delta writer and where its input is staged.
-    pub delta: Option<(crate::lakehouse::DeltaSink, PathBuf)>,
+    /// Set for sinks that commit to an external system (lakehouse, databases): the input is
+    /// staged to scratch files during the run and handed to the sink at commit.
+    pub staged: Option<Staged>,
+}
+
+/// A sink that writes all its rows in one step at commit time.
+#[async_trait::async_trait]
+pub(crate) trait StagedSink: Send + Sync {
+    async fn commit(&self, input: DataFrame) -> Result<(), EngineError>;
+}
+
+pub(crate) struct Staged {
+    pub sink: Box<dyn StagedSink>,
+    pub dir: PathBuf,
+    pub schema: datafusion::arrow::datatypes::SchemaRef,
+    pub ctx: datafusion::prelude::SessionContext,
 }
 
 fn sibling(target: &Path, tag: &str, run_id: &str) -> PathBuf {
@@ -60,8 +74,8 @@ impl SinkPlan {
 
     /// Writes all rows to the staging path. Returns the row count.
     pub async fn write_staged(&self) -> Result<u64, EngineError> {
-        if let Some((delta, staging)) = &self.delta {
-            return delta.prepare(self.df.clone(), staging).await;
+        if let Some(st) = &self.staged {
+            return Ok(crate::shared::spill(self.df.clone(), &st.dir, st.schema.clone()).await?);
         }
         let staging = self.staging();
         if let Some(parent) = staging.parent() {
@@ -91,9 +105,13 @@ impl SinkPlan {
 
     /// Moves the staged output into place.
     pub async fn commit(&self) -> Result<(), EngineError> {
-        if let Some((delta, staging)) = &self.delta {
-            let r = delta.commit(staging).await;
-            let _ = remove_path(staging);
+        if let Some(st) = &self.staged {
+            let r = async {
+                let input = st.ctx.read_table(crate::shared::open_spill(&st.dir, st.schema.clone())?)?;
+                st.sink.commit(input).await
+            }
+            .await;
+            let _ = remove_path(&st.dir);
             return r.map_err(|e| EngineError::Other(format!("sink `{}`: {e}", self.step)));
         }
         let staging = self.staging();
@@ -133,8 +151,8 @@ impl SinkPlan {
     }
 
     pub fn abort(&self) {
-        if let Some((_, staging)) = &self.delta {
-            let _ = remove_path(staging);
+        if let Some(st) = &self.staged {
+            let _ = remove_path(&st.dir);
             return;
         }
         let _ = remove_path(&self.staging());

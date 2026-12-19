@@ -22,6 +22,11 @@ pub struct CompileOptions {
     pub scratch_dir: Option<PathBuf>,
     /// Lakehouse location for `source.lakehouse` and `sink.lakehouse`.
     pub warehouse: Option<crate::lakehouse::Warehouse>,
+    /// Named connections for database steps.
+    pub connections: kiln_spec::Connections,
+    /// Where incremental sources keep their watermarks. Without it, incremental sources
+    /// start from `initial` every run and nothing is saved.
+    pub state_dir: Option<PathBuf>,
 }
 
 impl Default for CompileOptions {
@@ -33,6 +38,8 @@ impl Default for CompileOptions {
             share: true,
             scratch_dir: None,
             warehouse: None,
+            connections: Default::default(),
+            state_dir: None,
         }
     }
 }
@@ -56,6 +63,9 @@ pub struct Compiled {
     pub(crate) sinks: Vec<SinkPlan>,
     /// Scratch directory of this run, removed when the run ends.
     pub(crate) run_scratch: Option<PathBuf>,
+    /// Watermarks to save after a successful run, and where.
+    pub(crate) state_dir: Option<PathBuf>,
+    pub(crate) watermarks: IndexMap<String, crate::state::Watermark>,
 }
 
 /// A column as shown to users: name, Arrow type, nullability.
@@ -113,6 +123,11 @@ pub async fn compile(spec: PipelineSpec, ctx: SessionContext, opts: &CompileOpti
     let mut sources: Vec<(String, PathBuf)> = Vec::new();
     let scratch = opts.scratch_dir.clone().unwrap_or_else(std::env::temp_dir).join(format!("datakiln-{}", opts.run_id));
     let shared = opts.share.then(|| SharedFactory::new(scratch.clone()));
+    let state = match &opts.state_dir {
+        Some(dir) => crate::state::load(dir, &spec.metadata.name)?,
+        None => Default::default(),
+    };
+    let mut watermarks = IndexMap::new();
 
     for &i in &graph.topo_order {
         let step = &spec.steps[i];
@@ -153,6 +168,8 @@ pub async fn compile(spec: PipelineSpec, ctx: SessionContext, opts: &CompileOpti
             shared: shared.as_ref(),
             warehouse: opts.warehouse.as_ref(),
             scratch: &scratch,
+            connections: &opts.connections,
+            watermark: state.watermarks.get(&step.id),
         };
         match steps::build(&sc, inputs).await {
             Ok(built) => {
@@ -172,6 +189,7 @@ pub async fn compile(spec: PipelineSpec, ctx: SessionContext, opts: &CompileOpti
                     ports.insert(r, df);
                 }
                 sinks.extend(built.sink);
+                watermarks.extend(built.watermark.map(|w| (step.id.clone(), w)));
                 sources.extend(built.source_path.map(|p| (step.id.clone(), p)));
             }
             Err(e) => {
@@ -196,7 +214,18 @@ pub async fn compile(spec: PipelineSpec, ctx: SessionContext, opts: &CompileOpti
         .map(|p| Diagnostic::at(&p.step, format!("output port `{}` is not used", p.port)))
         .collect();
 
-    Ok(Compiled { spec, params, ctx, run_id: opts.run_id.clone(), ports, warnings, sinks, run_scratch: Some(scratch) })
+    Ok(Compiled {
+        spec,
+        params,
+        ctx,
+        run_id: opts.run_id.clone(),
+        ports,
+        warnings,
+        sinks,
+        run_scratch: Some(scratch),
+        state_dir: opts.state_dir.clone(),
+        watermarks,
+    })
 }
 
 /// Absolute, normalized form of a path that may not exist yet.
