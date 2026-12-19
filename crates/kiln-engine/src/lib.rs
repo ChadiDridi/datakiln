@@ -10,6 +10,7 @@ mod cdc;
 mod compile;
 mod error;
 pub mod functions;
+mod kafka;
 pub mod lakehouse;
 mod postgres;
 mod run;

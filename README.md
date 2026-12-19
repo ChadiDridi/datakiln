@@ -55,6 +55,7 @@ covers the core of what teams buy Snowflake or Databricks for, on their own serv
 | `source.lakehouse`, `sink.lakehouse` | Delta Lake tables: append, overwrite, merge on keys (with deletes), SCD type 2; time travel by version or time |
 | `source.postgres`, `sink.postgres` | PostgreSQL: table or query, incremental, parallel reads; append, overwrite, upsert |
 | `source.postgres_cdc` | Inserts, updates and deletes of a PostgreSQL table from a logical replication slot |
+| `source.kafka`, `sink.kafka` | Kafka topics: new records per run (text or JSON), offsets kept between runs; produce rows as JSON |
 
 ### Lakehouse and databases
 

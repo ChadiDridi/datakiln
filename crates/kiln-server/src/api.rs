@@ -727,10 +727,12 @@ async fn put_connection(
 ) -> J {
     user.require(Role::Admin)?;
     valid_name("connection", &name)?;
-    if b.kind != "postgres" {
-        return Err(ApiError::bad_request(format!("unknown connection type `{}`; supported: postgres", b.kind)));
+    match b.kind.as_str() {
+        "postgres" => check_connection_url(&b.url)?,
+        "kafka" if b.url.starts_with("kafka://") && !b.url.contains('@') => {}
+        "kafka" => return Err(ApiError::bad_request("kafka URLs look like kafka://host:port[,host:port]")),
+        k => return Err(ApiError::bad_request(format!("unknown connection type `{k}`; supported: postgres, kafka"))),
     }
-    check_connection_url(&b.url)?;
     st.db.with(|c| {
         c.execute(
             "INSERT INTO connections (name, kind, url, updated_at, updated_by) VALUES (?1, ?2, ?3, ?4, ?5) \

@@ -38,6 +38,8 @@ pub(crate) const STEP_TYPES: &[(&str, &str)] = &[
     ("source.postgres", "Read a PostgreSQL table or query, optionally incremental or partitioned"),
     ("sink.postgres", "Write a PostgreSQL table: append, overwrite, merge (upsert) on keys"),
     ("source.postgres_cdc", "Changes (insert, update, delete) of a PostgreSQL table from a logical slot"),
+    ("source.kafka", "Read the new records of a Kafka topic (text or JSON); offsets saved per run"),
+    ("sink.kafka", "Produce rows as JSON records to a Kafka topic, optionally keyed"),
 ];
 
 pub(crate) struct StepCtx<'a> {
@@ -145,6 +147,16 @@ pub(crate) async fn build(sc: &StepCtx<'_>, mut inputs: IndexMap<String, DataFra
     if t == "source.postgres_cdc" {
         expect_inputs(&inputs, &[])?;
         return Ok(out(postgres_cdc(sc).await?));
+    }
+    if t == "source.kafka" {
+        expect_inputs(&inputs, &[])?;
+        let (df, watermark) = kafka_source(sc).await?;
+        return Ok(Built { watermark, ..out(df) });
+    }
+    if t == "sink.kafka" {
+        expect_inputs(&inputs, &["in"])?;
+        let df = inputs.shift_remove("in").expect("checked");
+        return Ok(Built { outputs: vec![], sink: Some(kafka_sink(sc, df)?), source_path: None, watermark: None });
     }
     if t == "sink.postgres" {
         expect_inputs(&inputs, &["in"])?;
@@ -1218,4 +1230,94 @@ async fn postgres_cdc(sc: &StepCtx<'_>) -> R<DataFrame> {
         }));
     }
     sc.ctx.read_table(std::sync::Arc::new(table)).map_err(df_err)
+}
+
+// ---------------------------------------------------------------- kafka
+
+#[derive(Deserialize, Default, Clone, Copy, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum KafkaStart {
+    /// First run reads everything still retained.
+    #[default]
+    Earliest,
+    /// First run reads nothing and only remembers where the topic ends.
+    Latest,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KafkaSourceConfig {
+    topic: String,
+    #[serde(default)]
+    format: crate::kafka::Format,
+    /// For `format: json`: column name to type.
+    #[serde(default)]
+    columns: IndexMap<String, String>,
+    #[serde(default)]
+    start: KafkaStart,
+}
+
+const KAFKA_OFFSETS: &str = "__kafka_offsets";
+
+async fn kafka_source(sc: &StepCtx<'_>) -> R<(DataFrame, Option<crate::state::Watermark>)> {
+    let cfg: KafkaSourceConfig = config(sc.step)?;
+    let (_, url) = connection_url(sc, "kafka")?;
+    let topic = sc.params.substitute_text(&cfg.topic)?;
+    let columns = cfg
+        .columns
+        .iter()
+        .map(|(n, t)| parse_type(t).map(|t| Field::new(n, t, true)).map_err(|e| format!("column `{n}`: {e}")))
+        .collect::<R<Vec<_>>>()?;
+    let saved: Option<std::collections::BTreeMap<i32, i64>> = match sc.watermark {
+        Some(w) if w.column == KAFKA_OFFSETS => {
+            Some(serde_json::from_str(&w.value).map_err(|e| format!("saved offsets are unreadable: {e}"))?)
+        }
+        _ => None,
+    };
+    let (table, ends) = crate::kafka::KafkaTable::open(
+        url,
+        topic,
+        cfg.format,
+        columns,
+        saved.as_ref(),
+        cfg.start == KafkaStart::Latest,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let df = sc.ctx.read_table(std::sync::Arc::new(table)).map_err(df_err)?;
+    let w = crate::state::Watermark { column: KAFKA_OFFSETS.into(), value: serde_json::to_string(&ends).expect("map") };
+    Ok((df, Some(w)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KafkaSinkConfig {
+    topic: String,
+    /// Column used as the record key (same key, same partition).
+    #[serde(default)]
+    key: Option<String>,
+}
+
+fn kafka_sink(sc: &StepCtx, df: DataFrame) -> R<SinkPlan> {
+    let cfg: KafkaSinkConfig = config(sc.step)?;
+    let (conn, url) = connection_url(sc, "kafka")?;
+    let topic = sc.params.substitute_text(&cfg.topic)?;
+    if let Some(k) = &cfg.key {
+        require_column(&df, k)?;
+    }
+    let schema = std::sync::Arc::new(df.schema().as_arrow().clone());
+    let sink = crate::kafka::KafkaSink { url, topic: topic.clone(), key: cfg.key };
+    Ok(SinkPlan {
+        step: sc.step.id.clone(),
+        df,
+        format: FileFormat::Parquet,
+        target: PathBuf::from(format!("kafka:/{conn}/{topic}")),
+        mode: WriteMode::Append,
+        partition_by: vec![],
+        single_file: false,
+        csv_header: false,
+        csv_delimiter: b',',
+        run_id: sc.run_id.to_string(),
+        staged: Some(staged(sc, &schema, Box::new(sink))),
+    })
 }

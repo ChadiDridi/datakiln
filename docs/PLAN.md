@@ -114,7 +114,10 @@ when the server sends compiled pipelines to workers.
       deletes with `delete_when`
 - [x] SCD type 2 (`sink.lakehouse` mode `scd2`): one Delta merge closes changed versions
       and inserts new ones, optional closing of keys missing from a snapshot (tested)
-- [ ] Kafka source and sink
+- [x] Kafka source and sink (`source.kafka`, `sink.kafka`, tested against Redpanda): each
+      run reads the records between the saved offsets and the end offsets seen at start,
+      text or JSON into typed columns; offsets saved after commit (tested: a failed run
+      re-reads); sink produces JSON rows keyed by a column, at least once
 - [ ] Data quality results per run, table lineage, Talend job importer (subset)
 
 ### Phase 5: scale out

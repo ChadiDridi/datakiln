@@ -10,7 +10,7 @@ rust-version.workspace = true
 [dependencies]
 kiln-spec.workspace = true
 datafusion.workspace = true
-arrow.workspace = true
+arrow = { workspace = true, features = ["json"] }
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -22,6 +22,7 @@ deltalake.workspace = true
 url.workspace = true
 tokio-postgres.workspace = true
 bytes.workspace = true
+rskafka.workspace = true
 indexmap.workspace = true
 
 [dev-dependencies]

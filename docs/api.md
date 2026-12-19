@@ -86,7 +86,7 @@ are encrypted (AES-256-GCM) and can be written, never read back.
 | Method and path | Body | Returns |
 |---|---|---|
 | `GET /api/connections` | | `[{name, type, url, updated_at, updated_by}]` (editor) |
-| `PUT /api/connections/{name}` | `{type: "postgres", url}` | e.g. `postgres://etl:${secret.crm_pw}@db:5432/crm` |
+| `PUT /api/connections/{name}` | `{type, url}` | `postgres` (e.g. `postgres://etl:${secret.crm_pw}@db:5432/crm`) or `kafka` (`kafka://host:9092[,host:9092]`) |
 | `DELETE /api/connections/{name}` | | |
 | `GET /api/secrets` | | names only |
 | `PUT /api/secrets/{name}` | `{value}` | |
