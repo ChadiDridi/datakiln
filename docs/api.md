@@ -65,13 +65,20 @@ appear as strings in rows, so no digits are lost.
 |---|---|---|
 | `POST /api/pipelines/{name}/runs` | `{params?}` | the run, status `queued` |
 | `GET /api/runs?pipeline=&status=&limit=` | | newest first: `[{id, pipeline, version, status, trigger, params, created_at, created_by, started_at, finished_at, rows, error, report}]` |
-| `GET /api/runs/{id}` | | one run; `report.sinks: [{step, target, rows, millis}]` |
+| `GET /api/runs/{id}` | | one run; `report: {sources: [{step, dataset}], sinks: [{step, target, dataset, rows, rejects, millis}], dropped: [{step, rows}]}` |
 | `GET /api/runs/{id}/logs` | | `[{ts, level, message}]` |
 | `POST /api/runs/{id}/cancel` | | queued runs only |
 | `GET /api/schedules` | | `[{id, pipeline, cron, params, enabled, next_at, last_run_id, created_by}]` |
 | `POST /api/schedules` | `{pipeline, cron, params?}` | cron in UTC: five fields, or six with seconds first |
 | `PATCH /api/schedules/{id}` | `{enabled}` | |
 | `DELETE /api/schedules/{id}` | | |
+
+| `GET /api/pipelines/{name}/quality?limit=` | | finished runs, newest first: `[{run_id, status, finished_at, check_failed, error, counts: {accepted, rejected, dropped, sinks, dropped_by}}]` |
+| `GET /api/lineage?dataset=` | | `{pipelines, datasets: [{id, kind, connection, name}], edges: [{pipeline, direction (in, out), step, dataset, rows, run_id, finished_at}]}` from each pipeline's latest succeeded run; with `dataset` (e.g. `lakehouse:sales.orders`), only pipelines that read or write it |
+
+A dataset id is `kind:name` or `kind:connection/name`: `file:/abs/path`,
+`lakehouse:schema.table`, `postgres:crm/public.orders`, `kafka:events/orders`.
+`check_failed` is true when a sink's `expect` bounds failed; such a run committed nothing.
 
 Run status: `queued`, `running`, `succeeded`, `failed`, `cancelled`. At most one run per
 pipeline runs at a time; `--max-runs` bounds the total. Runs left `running` by a stopped

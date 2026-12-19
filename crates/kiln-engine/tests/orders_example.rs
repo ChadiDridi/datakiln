@@ -206,3 +206,71 @@ steps:
     let left: Vec<_> = std::fs::read_dir(&scratch).map(|d| d.flatten().collect()).unwrap_or_default();
     assert!(left.is_empty(), "run scratch not cleaned: {left:?}");
 }
+
+#[tokio::test]
+async fn report_has_lineage_and_quality_counts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("out");
+    let c = compile(spec(), new_session(&EngineOptions::default()).unwrap(), &opts(&out)).await.unwrap();
+    let report = c.run().await.unwrap();
+
+    let sources: Vec<String> = report.sources.iter().map(|s| format!("{}={}", s.step, s.dataset)).collect();
+    let data = example_dir().join("data");
+    assert_eq!(
+        sources,
+        [
+            format!("raw_orders=file:{}", data.join("orders.csv").display()),
+            format!("countries=file:{}", data.join("countries.csv").display()),
+        ]
+    );
+    let sink = |step: &str| report.sinks.iter().find(|s| s.step == step).unwrap();
+    assert_eq!(
+        sink("orders_table").dataset.as_ref().unwrap().to_string(),
+        format!("file:{}", out.join("orders").display())
+    );
+    assert!(sink("cast_rejects").rejects && sink("lookup_rejects").rejects);
+    assert!(!sink("orders_table").rejects && !sink("daily_table").rejects);
+    assert_eq!(report.rejected_rows(), 3);
+    assert_eq!(report.accepted_rows(), 9);
+}
+
+#[tokio::test]
+async fn dropped_rows_are_counted() {
+    let mut s = spec();
+    // Drop bad casts instead of routing them: the count must still show up.
+    s.steps.retain(|st| st.id != "cast_rejects");
+    let typed = s.steps.iter_mut().find(|st| st.id == "typed").unwrap();
+    typed.config["on_error"] = "drop".into();
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("out");
+    let c = compile(s, new_session(&EngineOptions::default()).unwrap(), &opts(&out)).await.unwrap();
+    let report = c.run().await.unwrap();
+    assert_eq!(report.dropped.len(), 1);
+    assert_eq!((report.dropped[0].step.as_str(), report.dropped[0].rows), ("typed", 2));
+}
+
+#[tokio::test]
+async fn failed_expectation_commits_nothing() {
+    let mut s = spec();
+    let rejects = s.steps.iter_mut().find(|st| st.id == "cast_rejects").unwrap();
+    rejects.expect = Some(kiln_spec::Expect { min_rows: None, max_rows: Some(1) });
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("out");
+    let c = compile(s.clone(), new_session(&EngineOptions::default()).unwrap(), &opts(&out)).await.unwrap();
+    let err = c.run().await.unwrap_err().to_string();
+    assert!(err.contains("sink `cast_rejects` wrote 2 rows, expected at most 1"), "{err}");
+    assert!(!out.join("orders").exists(), "a failed check must not publish outputs");
+    assert!(!out.join("rejects/cast.csv").exists());
+
+    // Within bounds, the run commits.
+    let rejects = s.steps.iter_mut().find(|st| st.id == "cast_rejects").unwrap();
+    rejects.expect = Some(kiln_spec::Expect { min_rows: Some(1), max_rows: Some(2) });
+    let c = compile(s.clone(), new_session(&EngineOptions::default()).unwrap(), &opts(&out)).await.unwrap();
+    c.run().await.unwrap();
+    assert!(out.join("orders").exists());
+
+    // `expect` belongs on sinks only.
+    s.steps.iter_mut().find(|st| st.id == "typed").unwrap().expect = Some(kiln_spec::Expect::default());
+    let Err(err) = compile(s, new_session(&EngineOptions::default()).unwrap(), &opts(&out)).await else { panic!() };
+    assert!(err.to_string().contains("only applies to sink steps"), "{err}");
+}

@@ -124,7 +124,13 @@ when the server sends compiled pipelines to workers.
       run reads the records between the saved offsets and the end offsets seen at start,
       text or JSON into typed columns; offsets saved after commit (tested: a failed run
       re-reads); sink produces JSON rows keyed by a column, at least once
-- [ ] Data quality results per run, table lineage, Talend job importer (subset)
+- [x] Data quality results per run: rows per sink, rejected rows (sinks fed by a `reject`
+      port), rows dropped by `on_error: drop`, counted by the execution that wrote them;
+      `expect: {min_rows, max_rows}` on sinks checked before commit (tested: a failed check
+      commits nothing); `GET /api/pipelines/{name}/quality`
+- [x] Table lineage per run (files, lakehouse tables, Postgres tables, Kafka topics) and
+      `GET /api/lineage` (tested). Postgres `query` sources are recorded as `query`
+- [ ] Talend job importer (subset): not started; needs real Talend job exports to test against
 
 ### Phase 5: scale out
 

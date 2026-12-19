@@ -25,7 +25,7 @@ mod types;
 pub use compile::{ColumnInfo, CompileOptions, Compiled, compile};
 pub use error::EngineError;
 pub use lakehouse::Warehouse;
-pub use run::{RunReport, SinkReport};
+pub use run::{Dataset, DroppedReport, RunReport, SinkReport, SourceReport};
 pub use session::{EngineOptions, new_session};
 pub use types::parse_type;
 

@@ -38,6 +38,8 @@ pub fn routes(_state: AppState) -> Router<AppState> {
         .route("/api/pipelines/{name}", get(get_pipeline).put(put_pipeline).delete(delete_pipeline))
         .route("/api/pipelines/{name}/versions", get(pipeline_versions))
         .route("/api/pipelines/{name}/runs", post(start_run))
+        .route("/api/pipelines/{name}/quality", get(pipeline_quality))
+        .route("/api/lineage", get(lineage))
         .route("/api/validate", post(validate))
         .route("/api/preview", post(preview))
         .route("/api/runs", get(list_runs))
@@ -73,6 +75,8 @@ pub const PROTECTED: &[(&str, &str)] = &[
     ("DELETE", "/api/pipelines/x"),
     ("GET", "/api/pipelines/x/versions"),
     ("POST", "/api/pipelines/x/runs"),
+    ("GET", "/api/pipelines/x/quality"),
+    ("GET", "/api/lineage"),
     ("POST", "/api/validate"),
     ("POST", "/api/preview"),
     ("GET", "/api/runs"),
@@ -589,6 +593,101 @@ async fn cancel_run(State(st): State<AppState>, user: User, Path(id): Path<i64>)
     }
     st.db.audit(&user.name, "run.cancel", &id.to_string(), "")?;
     run_json(&st, id).map(Json)
+}
+
+// ---------------------------------------------------------------- quality and lineage
+
+/// Row counts of recent finished runs: written, rejected (sinks fed by a `reject` port) and
+/// dropped (`on_error: drop`), with the error of failed runs (including failed `expect`s).
+async fn pipeline_quality(
+    State(st): State<AppState>,
+    _user: User,
+    Path(name): Path<String>,
+    Query(l): Query<Limit>,
+) -> J {
+    load_pipeline(&st, &name)?;
+    type Row = (i64, String, Option<String>, Option<String>, Option<String>);
+    let rows: Vec<Row> = st.db.with(|c| {
+        let mut s = c.prepare(
+            "SELECT id, status, finished_at, error, report FROM runs \
+             WHERE pipeline = ?1 AND status IN ('succeeded', 'failed') ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows = s.query_map((&name, l.limit.unwrap_or(50).clamp(1, 1000)), |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?;
+        rows.collect()
+    })?;
+    let runs: Vec<Value> = rows
+        .into_iter()
+        .map(|(id, status, finished_at, error, report)| {
+            let report = report.and_then(|r| serde_json::from_str::<kiln_engine::RunReport>(&r).ok());
+            let counts = report.as_ref().map(|r| {
+                json!({
+                    "accepted": r.accepted_rows(), "rejected": r.rejected_rows(), "dropped": r.dropped_rows(),
+                    "sinks": r.sinks.iter().map(|s| json!({"step": s.step, "rows": s.rows, "rejects": s.rejects})).collect::<Vec<_>>(),
+                    "dropped_by": r.dropped.iter().map(|d| json!({"step": d.step, "rows": d.rows})).collect::<Vec<_>>(),
+                })
+            });
+            json!({
+                "run_id": id, "status": status, "finished_at": finished_at,
+                "check_failed": error.as_deref().is_some_and(|e| e.starts_with("quality check failed")),
+                "error": error, "counts": counts,
+            })
+        })
+        .collect();
+    Ok(Json(json!(runs)))
+}
+
+#[derive(Deserialize)]
+struct LineageFilter {
+    dataset: Option<String>,
+}
+
+/// Datasets and the pipelines that read or write them, from each pipeline's latest
+/// succeeded run. With `dataset`, only pipelines touching that dataset.
+async fn lineage(State(st): State<AppState>, _user: User, Query(f): Query<LineageFilter>) -> J {
+    type Row = (String, String, String, String, String, Option<String>, String, Option<i64>, i64, Option<String>);
+    let rows: Vec<Row> = st.db.with(|c| {
+        let mut s = c.prepare(
+            "WITH latest AS (SELECT l.pipeline, max(l.run_id) AS run_id FROM lineage l \
+                             JOIN pipelines p ON p.name = l.pipeline GROUP BY l.pipeline) \
+             SELECT l.pipeline, l.direction, l.step, l.dataset, l.kind, l.connection, l.name, l.rows, l.run_id, \
+                    r.finished_at \
+             FROM lineage l JOIN latest ON latest.run_id = l.run_id JOIN runs r ON r.id = l.run_id \
+             WHERE ?1 IS NULL OR l.pipeline IN \
+                   (SELECT x.pipeline FROM lineage x JOIN latest y ON y.run_id = x.run_id WHERE x.dataset = ?1) \
+             ORDER BY l.pipeline, l.direction, l.step",
+        )?;
+        let rows = s.query_map([&f.dataset], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+                r.get(9)?,
+            ))
+        })?;
+        rows.collect()
+    })?;
+    let mut datasets: indexmap::IndexMap<String, Value> = indexmap::IndexMap::new();
+    let mut pipelines: indexmap::IndexSet<String> = indexmap::IndexSet::new();
+    let edges: Vec<Value> = rows
+        .into_iter()
+        .map(|(pipeline, direction, step, dataset, kind, connection, name, rows, run_id, at)| {
+            datasets
+                .entry(dataset.clone())
+                .or_insert_with(|| json!({ "id": dataset, "kind": kind, "connection": connection, "name": name }));
+            pipelines.insert(pipeline.clone());
+            json!({ "pipeline": pipeline, "direction": direction, "step": step, "dataset": dataset,
+                    "rows": rows, "run_id": run_id, "finished_at": at })
+        })
+        .collect();
+    Ok(Json(json!({ "pipelines": pipelines, "datasets": datasets.into_values().collect::<Vec<_>>(), "edges": edges })))
 }
 
 // ---------------------------------------------------------------- schedules

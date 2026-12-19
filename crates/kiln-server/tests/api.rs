@@ -258,6 +258,54 @@ async fn pipeline_lifecycle_and_runs() {
     assert_eq!(list[0]["last_run_status"], "succeeded");
     let (_, audit) = t.admin("GET", "/api/audit", None).await;
     assert!(audit.to_string().contains("pipeline.save") && audit.to_string().contains("run.start"));
+
+    // Quality: accepted and rejected rows per run.
+    let (s, q) = t.admin("GET", "/api/pipelines/daily/quality", None).await;
+    assert_eq!(s, StatusCode::OK, "{q}");
+    assert_eq!(q[0]["counts"]["accepted"], 2, "{q}");
+    assert_eq!(q[0]["counts"]["rejected"], 1, "{q}");
+    assert_eq!(q[0]["check_failed"], false);
+
+    // Lineage: the file read and the table plus reject file written.
+    let (_, l) = t.admin("GET", "/api/lineage", None).await;
+    let edges: Vec<String> = l["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            format!(
+                "{} {} {}",
+                e["direction"].as_str().unwrap(),
+                e["step"].as_str().unwrap(),
+                e["dataset"].as_str().unwrap()
+            )
+        })
+        .collect();
+    let file = |n: &str| files.join(n).display().to_string();
+    assert_eq!(
+        edges,
+        [
+            format!("in raw file:{}", file("in.csv")),
+            format!("out bad file:{}", file("rejects")),
+            "out lake lakehouse:sales.orders".to_string()
+        ],
+        "{l}"
+    );
+    let (_, l) = t.admin("GET", "/api/lineage?dataset=lakehouse:sales.orders", None).await;
+    assert_eq!(l["pipelines"], json!(["daily"]));
+    let (_, l) = t.admin("GET", "/api/lineage?dataset=lakehouse:nope", None).await;
+    assert_eq!(l["edges"], json!([]));
+
+    // A failed expectation fails the run and commits nothing.
+    let strict =
+        PIPELINE.replace("config: { path: rejects } }", "config: { path: rejects }, expect: { max_rows: 0 } }");
+    t.admin("PUT", "/api/pipelines/daily", Some(json!({ "yaml": strict }))).await;
+    let (_, run) = t.admin("POST", "/api/pipelines/daily/runs", Some(json!({}))).await;
+    let run = t.wait_run(run["id"].as_i64().unwrap()).await;
+    assert_eq!(run["status"], "failed", "{run}");
+    let (_, q) = t.admin("GET", "/api/pipelines/daily/quality", None).await;
+    assert_eq!(q[0]["check_failed"], true, "{q}");
+    assert!(q[0]["error"].as_str().unwrap().contains("sink `bad` wrote 1 rows, expected at most 0"), "{q}");
 }
 
 #[tokio::test]

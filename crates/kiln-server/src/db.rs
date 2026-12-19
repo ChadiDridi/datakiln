@@ -95,6 +95,19 @@ CREATE TABLE IF NOT EXISTS schedules (
     created_at  TEXT NOT NULL,
     created_by  TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS lineage (
+    run_id     INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    pipeline   TEXT NOT NULL,
+    direction  TEXT NOT NULL CHECK (direction IN ('in', 'out')),
+    step       TEXT NOT NULL,
+    dataset    TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    connection TEXT,
+    name       TEXT NOT NULL,
+    rows       INTEGER
+);
+CREATE INDEX IF NOT EXISTS lineage_dataset ON lineage (dataset);
+CREATE INDEX IF NOT EXISTS lineage_pipeline ON lineage (pipeline, run_id);
 CREATE TABLE IF NOT EXISTS audit (
     id     INTEGER PRIMARY KEY,
     ts     TEXT NOT NULL,

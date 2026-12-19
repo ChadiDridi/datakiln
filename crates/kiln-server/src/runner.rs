@@ -160,12 +160,37 @@ fn finish(state: &AppState, id: i64, result: Result<kiln_engine::RunReport, Stri
         state.db.log(id, "error", e);
     }
     let _ = state.db.with(|c| {
-        c.execute(
+        let tx = c.transaction()?;
+        tx.execute(
             "UPDATE runs SET status = ?1, finished_at = ?2, rows = ?3, report = ?4, error = ?5, lease_until = NULL \
              WHERE id = ?6",
             (status, now(), rows, report, error, id),
-        )
+        )?;
+        if let Ok(r) = &result {
+            record_lineage(&tx, id, r)?;
+        }
+        tx.commit()
     });
+}
+
+/// Datasets read and written by a succeeded run.
+fn record_lineage(tx: &rusqlite::Transaction, id: i64, r: &kiln_engine::RunReport) -> rusqlite::Result<()> {
+    let mut stmt = tx.prepare(
+        "INSERT INTO lineage (run_id, pipeline, direction, step, dataset, kind, connection, name, rows) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+    )?;
+    let mut put = |dir: &str, step: &str, d: &kiln_engine::Dataset, rows: Option<i64>| {
+        stmt.execute((id, &r.pipeline, dir, step, d.to_string(), &d.kind, &d.connection, &d.name, rows)).map(|_| ())
+    };
+    for s in &r.sources {
+        put("in", &s.step, &s.dataset, None)?;
+    }
+    for s in &r.sinks {
+        if let Some(d) = &s.dataset {
+            put("out", &s.step, d, Some(s.rows as i64))?;
+        }
+    }
+    Ok(())
 }
 
 pub fn next_occurrence(

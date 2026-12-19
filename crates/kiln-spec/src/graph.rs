@@ -46,6 +46,16 @@ pub fn validate_graph(spec: &PipelineSpec) -> Result<ValidatedGraph, SpecError> 
         if index.insert(step.id.as_str(), i).is_some() {
             diags.push(Diagnostic::at(&step.id, "duplicate step id"));
         }
+        if let Some(e) = &step.expect {
+            if !step.step_type.starts_with("sink.") {
+                diags.push(Diagnostic::at(&step.id, "`expect` only applies to sink steps"));
+            }
+            if let (Some(min), Some(max)) = (e.min_rows, e.max_rows)
+                && min > max
+            {
+                diags.push(Diagnostic::at(&step.id, "`expect`: min_rows is greater than max_rows"));
+            }
+        }
     }
     for id in spec.layout.keys() {
         if !index.contains_key(id.as_str()) {

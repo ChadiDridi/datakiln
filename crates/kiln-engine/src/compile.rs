@@ -71,6 +71,11 @@ pub struct Compiled {
     pub(crate) state_dir: Option<PathBuf>,
     pub(crate) watermarks: IndexMap<String, crate::state::Watermark>,
     pub(crate) after_commit: Vec<std::sync::Arc<dyn crate::sink::AfterCommit>>,
+    /// Dataset read or written by each source and sink step (lineage).
+    pub datasets: IndexMap<String, crate::Dataset>,
+    /// Sink steps fed, directly or through other steps, by a `reject` port.
+    pub reject_sinks: IndexSet<String>,
+    pub(crate) dropped: IndexMap<String, std::sync::Arc<std::sync::atomic::AtomicU64>>,
 }
 
 /// A column as shown to users: name, Arrow type, nullability.
@@ -134,6 +139,8 @@ pub async fn compile(spec: PipelineSpec, ctx: SessionContext, opts: &CompileOpti
     };
     let mut watermarks = IndexMap::new();
     let after_commit = std::sync::Mutex::new(Vec::new());
+    let dropped = std::sync::Mutex::new(IndexMap::new());
+    let mut datasets = IndexMap::new();
 
     for &i in &graph.topo_order {
         let step = &spec.steps[i];
@@ -178,7 +185,19 @@ pub async fn compile(spec: PipelineSpec, ctx: SessionContext, opts: &CompileOpti
             watermark: state.watermarks.get(&step.id),
             data_roots: &opts.data_roots,
             after_commit: &after_commit,
+            dropped: &dropped,
         };
+        match steps::dataset(&sc) {
+            Ok(Some(d)) => {
+                datasets.insert(step.id.clone(), d);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                diags.push(Diagnostic::at(&step.id, e));
+                failed.insert(step.id.clone());
+                continue;
+            }
+        }
         match steps::build(&sc, inputs).await {
             Ok(built) => {
                 for (port, df) in built.outputs {
@@ -222,6 +241,8 @@ pub async fn compile(spec: PipelineSpec, ctx: SessionContext, opts: &CompileOpti
         .map(|p| Diagnostic::at(&p.step, format!("output port `{}` is not used", p.port)))
         .collect();
 
+    let reject_sinks = reject_fed(&spec, &graph, sinks.iter().map(|s| s.step.as_str()));
+
     Ok(Compiled {
         spec,
         params,
@@ -234,7 +255,38 @@ pub async fn compile(spec: PipelineSpec, ctx: SessionContext, opts: &CompileOpti
         state_dir: opts.state_dir.clone(),
         watermarks,
         after_commit: after_commit.into_inner().expect("not poisoned"),
+        datasets,
+        reject_sinks,
+        dropped: dropped.into_inner().expect("not poisoned"),
     })
+}
+
+/// The sinks among `sinks` that read a `reject` port, directly or through other steps.
+fn reject_fed<'a>(
+    spec: &PipelineSpec,
+    graph: &kiln_spec::ValidatedGraph,
+    sinks: impl Iterator<Item = &'a str>,
+) -> IndexSet<String> {
+    let index: std::collections::HashMap<&str, usize> =
+        spec.steps.iter().enumerate().map(|(i, s)| (s.id.as_str(), i)).collect();
+    let mut memo: std::collections::HashMap<usize, bool> = std::collections::HashMap::new();
+    fn walk(
+        i: usize,
+        graph: &kiln_spec::ValidatedGraph,
+        index: &std::collections::HashMap<&str, usize>,
+        memo: &mut std::collections::HashMap<usize, bool>,
+    ) -> bool {
+        if let Some(&v) = memo.get(&i) {
+            return v;
+        }
+        memo.insert(i, false); // the graph is acyclic; this only guards against surprises
+        let v = graph.inputs[i].iter().any(|(_, r)| {
+            r.port == "reject" || index.get(r.step.as_str()).is_some_and(|&j| walk(j, graph, index, memo))
+        });
+        memo.insert(i, v);
+        v
+    }
+    sinks.filter(|s| index.get(s).is_some_and(|&i| walk(i, graph, &index, &mut memo))).map(str::to_string).collect()
 }
 
 /// Absolute, normalized form of a path that may not exist yet.

@@ -61,7 +61,7 @@ covers the core of what teams buy Snowflake or Databricks for, on their own serv
 
 Tables live in a warehouse as Delta Lake tables named `schema.table`. The warehouse is a
 local directory or an S3 location (`--warehouse s3://bucket/prefix`, credentials from the
-standard `AWS_*` variables; tested with MinIO). Database
+standard `AWS_*` variables; tested with MinIO and versitygw). Database
 steps name a connection from a connections file, so specs hold no credentials:
 
 ```yaml
@@ -94,6 +94,37 @@ Incremental sources read the window between the saved watermark and the column's
 when the run starts, and save the new watermark only after every sink has committed, in
 `.datakiln/state` next to the spec (`--state-dir` to change). Postgres connections do not
 use TLS yet.
+
+### Data quality and lineage
+
+Every run reports, from the same execution that wrote the data:
+
+- rows written per sink, and which sinks receive rejected rows (fed by a `reject` port,
+  directly or through other steps);
+- rows removed by steps set to `on_error: drop` or `on_no_match: drop`;
+- the datasets read and written (files, lakehouse tables, Postgres tables, Kafka topics;
+  connections by name only).
+
+A sink can carry row-count checks. They run after every sink has written to staging and
+before anything is committed, so a failed check fails the run and changes nothing:
+
+```yaml
+  - id: bad_rows
+    type: sink.csv
+    input: typed.reject
+    config: { path: rejects }
+    expect: { max_rows: 100 }      # more than 100 rejects: fail, commit nothing
+  - id: lake
+    type: sink.lakehouse
+    input: typed
+    config: { table: sales.orders, mode: merge, keys: [id] }
+    expect: { min_rows: 1 }        # an empty extract is a failure, not a success
+```
+
+The server keeps these per run: `GET /api/pipelines/{name}/quality` (accepted, rejected
+and dropped rows over recent runs) and `GET /api/lineage` (which pipelines read and write
+which datasets, from each pipeline's latest succeeded run). A Postgres source with a
+`query` instead of a `table` is recorded as `query`: the tables inside it are not parsed.
 
 ## Quick start
 

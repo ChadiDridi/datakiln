@@ -199,6 +199,58 @@ impl ScalarUDFImpl for Assert {
     }
 }
 
+/// `keep(ok)`: returns `ok` unchanged and counts the rows where it is false, i.e. the rows
+/// a filter on it drops. Built per step (never registered by name) so a run can report how
+/// many rows each `on_error: drop` step removed, from the execution that wrote the data.
+#[derive(Debug)]
+pub(crate) struct CountDropped {
+    step: String,
+    counter: Arc<std::sync::atomic::AtomicU64>,
+    signature: Signature,
+}
+
+impl CountDropped {
+    pub(crate) fn new(step: &str, counter: Arc<std::sync::atomic::AtomicU64>) -> Self {
+        Self { step: step.to_string(), counter, signature: Signature::any(1, Volatility::Volatile) }
+    }
+}
+
+impl PartialEq for CountDropped {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.counter, &other.counter)
+    }
+}
+
+impl Eq for CountDropped {}
+
+impl std::hash::Hash for CountDropped {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.step.hash(state);
+    }
+}
+
+impl ScalarUDFImpl for CountDropped {
+    fn name(&self) -> &str {
+        "dk_count_dropped"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Boolean)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let keep = args.args[0].to_array(args.number_rows)?;
+        let flags = keep.as_any().downcast_ref::<BooleanArray>().expect("boolean argument");
+        let dropped = flags.len() - flags.true_count();
+        self.counter.fetch_add(dropped as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(ColumnarValue::Array(keep))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

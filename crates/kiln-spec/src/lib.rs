@@ -84,6 +84,31 @@ pub struct StepSpec {
     pub inputs: Option<Inputs>,
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub config: serde_json::Value,
+    /// Sinks only: row-count checks made after the run has written to staging and before
+    /// anything is committed. A failed check fails the run and commits nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<Expect>,
+}
+
+/// Bounds on the rows a sink writes in one run.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Expect {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_rows: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rows: Option<u64>,
+}
+
+impl Expect {
+    /// A description of the failed bound, if `rows` is outside it.
+    pub fn check(&self, rows: u64) -> Option<String> {
+        match (self.min_rows, self.max_rows) {
+            (Some(min), _) if rows < min => Some(format!("wrote {rows} rows, expected at least {min}")),
+            (_, Some(max)) if rows > max => Some(format!("wrote {rows} rows, expected at most {max}")),
+            _ => None,
+        }
+    }
 }
 
 /// Named inputs (`{left: a, right: b}`) or a list (`[a, b, c]`, ports `in0`, `in1`, ...).
@@ -281,6 +306,7 @@ steps:
             input: None,
             inputs: Some(Inputs::List(vec!["a".into(), "b.out".into()])),
             config: serde_json::Value::Null,
+            expect: None,
         };
         let refs = s.input_refs().unwrap();
         assert_eq!(refs[1].0, "in1");

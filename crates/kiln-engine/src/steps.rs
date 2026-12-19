@@ -61,6 +61,8 @@ pub(crate) struct StepCtx<'a> {
     pub data_roots: &'a [PathBuf],
     /// Work to do after every sink has committed (e.g. advance a replication slot).
     pub after_commit: &'a std::sync::Mutex<Vec<std::sync::Arc<dyn crate::sink::AfterCommit>>>,
+    /// Rows removed by `on_error: drop` (and lookups with `on_no_match: drop`), per step.
+    pub dropped: &'a std::sync::Mutex<IndexMap<String, std::sync::Arc<std::sync::atomic::AtomicU64>>>,
 }
 
 pub(crate) struct Built {
@@ -126,6 +128,43 @@ fn expect_inputs(inputs: &IndexMap<String, DataFrame>, ports: &[&str]) -> R<()> 
         }
     }
     Ok(())
+}
+
+/// The dataset a source reads or a sink writes, after parameter substitution. Connections
+/// are recorded by name, never by URL.
+pub(crate) fn dataset(sc: &StepCtx) -> R<Option<crate::Dataset>> {
+    #[derive(Deserialize, Default)]
+    struct Fields {
+        table: Option<String>,
+        topic: Option<String>,
+        path: Option<String>,
+    }
+    let Some((_, kind)) = sc.step.step_type.split_once('.') else { return Ok(None) };
+    let f: Fields = if sc.step.config.is_object() {
+        serde_json::from_value(sc.step.config.clone()).unwrap_or_default()
+    } else {
+        Fields::default()
+    };
+    let text = |v: Option<&String>| v.map(|s| sc.params.substitute_text(s)).transpose();
+    let ds = |kind: &str, connection: Option<String>, name: String| crate::Dataset {
+        kind: kind.to_string(),
+        connection,
+        name,
+    };
+    Ok(match kind {
+        "lakehouse" => text(f.table.as_ref())?.map(|t| ds("lakehouse", None, t)),
+        "postgres" | "postgres_cdc" => {
+            // A query source has no single table; it is recorded as `query`.
+            let name = text(f.table.as_ref())?.unwrap_or_else(|| "query".into());
+            Some(ds("postgres", sc.step.connection.clone(), name))
+        }
+        "kafka" => text(f.topic.as_ref())?.map(|t| ds("kafka", sc.step.connection.clone(), t)),
+        "csv" | "parquet" | "json" => match &f.path {
+            Some(p) => Some(ds("file", None, resolve_path(sc, p)?.display().to_string())),
+            None => None,
+        },
+        _ => None,
+    })
 }
 
 pub(crate) async fn build(sc: &StepCtx<'_>, mut inputs: IndexMap<String, DataFrame>) -> R<Built> {
@@ -696,10 +735,12 @@ fn route(
             vec![("out".to_string(), good), ("reject".to_string(), bad)]
         }
         OnError::Drop => {
-            vec![(
-                "out".to_string(),
-                base.filter(ident(ERR).is_null()).and_then(|d| d.select(out_cols)).map_err(df_err)?,
-            )]
+            let counter = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            sc.dropped.lock().expect("not poisoned").insert(sc.step.id.clone(), counter.clone());
+            let keep =
+                datafusion::logical_expr::ScalarUDF::from(crate::functions::CountDropped::new(&sc.step.id, counter))
+                    .call(vec![ident(ERR).is_null()]);
+            vec![("out".to_string(), base.filter(keep).and_then(|d| d.select(out_cols)).map_err(df_err)?)]
         }
         OnError::Fail => {
             let assert = sc.ctx.udf("dk_assert").map_err(df_err)?;
