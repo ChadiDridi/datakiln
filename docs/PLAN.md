@@ -141,7 +141,11 @@ when the server sends compiled pipelines to workers.
 
 ### Phase 5: scale out
 
-- [ ] Distributed execution of a single query across workers
+- [x] Distributed execution of a single SQL query across query workers
+      (`datakiln query-worker`, `datakiln sql --workers`, on datafusion-distributed 5):
+      stages and shuffles over gRPC, shared-token auth (tested: two worker processes,
+      TPC-H q01, q03, q09, q18 at SF1 give the same results as one machine; wrong token
+      refused). Lakehouse tables and pipeline runs are not distributed yet
 - [ ] Container image and Helm chart
 - [ ] Iceberg tables: blocked; `iceberg-datafusion` 0.11 targets DataFusion 54, Datakiln is on 55
 

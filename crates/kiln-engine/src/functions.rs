@@ -14,7 +14,7 @@ use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF, Sca
 use datafusion::prelude::SessionContext;
 use std::sync::Arc;
 
-pub(crate) fn register_all(ctx: &SessionContext) {
+pub fn register_all(ctx: &SessionContext) {
     ctx.register_udf(ScalarUDF::from(ParseTemporal::new(Temporal::Date)));
     ctx.register_udf(ScalarUDF::from(ParseTemporal::new(Temporal::Timestamp)));
     ctx.register_udf(ScalarUDF::from(Assert::new()));

@@ -68,8 +68,22 @@ enum Command {
         /// Also expose every lakehouse table as `schema.table`.
         #[command(flatten)]
         warehouse: WarehouseArg,
+        /// Spread the query over these query workers: `http://host:port,...`. Every worker
+        /// must see the table paths. Token from DATAKILN_CLUSTER_TOKEN.
+        #[arg(long, env = "DATAKILN_WORKERS")]
+        workers: Option<String>,
+        /// With --workers: input bytes per scan task (default 16 MiB). Smaller spreads small
+        /// inputs over more workers.
+        #[arg(long, requires = "workers")]
+        bytes_per_task: Option<usize>,
         #[command(flatten)]
         engine: EngineArgs,
+    },
+    /// Serve a query worker for distributed `sql --workers`.
+    QueryWorker {
+        /// Address to listen on. Anything but loopback requires DATAKILN_CLUSTER_TOKEN.
+        #[arg(long, default_value = "127.0.0.1:7100")]
+        bind: std::net::SocketAddr,
     },
     /// List the step types.
     Steps,
@@ -348,17 +362,50 @@ async fn real_main() -> Result<()> {
             };
             df.show_limit(limit).await?;
         }
-        Command::Sql { query, tables, warehouse, engine } => {
-            let ctx = new_session(&engine.options()?)?;
-            if let Some(wh) = warehouse.open()? {
+        Command::Sql { query, tables, warehouse, workers, bytes_per_task, engine } => {
+            let local = new_session(&engine.options()?)?;
+            let ctx = match &workers {
+                Some(w) => {
+                    if warehouse.open()?.is_some() {
+                        bail!("--workers works on files (-t name=path); lakehouse tables run locally only");
+                    }
+                    let mut cluster =
+                        kiln_dist::Cluster::parse(w, cluster_token()).map_err(|e| anyhow!("--workers: {e}"))?;
+                    cluster.bytes_per_partition = bytes_per_task;
+                    kiln_dist::session(&cluster, local.copied_config())?
+                }
+                None => local,
+            };
+            if workers.is_none()
+                && let Some(wh) = warehouse.open()?
+            {
                 wh.register_all(&ctx).await?;
             }
             for (name, path) in parse_kv(&tables, "table")? {
+                // Workers resolve paths themselves: pass them absolute.
+                let path = if workers.is_some() {
+                    std::fs::canonicalize(&path)
+                        .with_context(|| format!("table `{name}`: {path}"))?
+                        .display()
+                        .to_string()
+                } else {
+                    path
+                };
                 register(&ctx, &name, &path).await?;
             }
             let start = Instant::now();
             let df = ctx.sql(&query).await?;
-            df.show().await?;
+            if workers.is_some() {
+                let plan = df.create_physical_plan().await?;
+                match kiln_dist::distribution(&plan) {
+                    Some((stages, tasks)) => eprintln!("distributed: {stages} stage(s), {tasks} task(s)"),
+                    None => eprintln!("not distributed: the input is too small to split (see --bytes-per-task)"),
+                }
+                let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?;
+                println!("{}", datafusion::arrow::util::pretty::pretty_format_batches(&batches)?);
+            } else {
+                df.show().await?;
+            }
             eprintln!("{:.3}s", start.elapsed().as_secs_f64());
         }
         Command::Table { warehouse, action } => {
@@ -381,6 +428,14 @@ async fn real_main() -> Result<()> {
                 }
             }
         }
+        Command::QueryWorker { bind } => {
+            let token = cluster_token();
+            if token.is_none() && !bind.ip().is_loopback() {
+                bail!("a query worker on {bind} runs any plan it is sent: set DATAKILN_CLUSTER_TOKEN");
+            }
+            eprintln!("datakiln query worker listening on {bind}");
+            kiln_dist::run_worker(bind, token).await.map_err(|e| anyhow!("{e}"))?;
+        }
         Command::Steps => {
             for (t, d) in kiln_engine::step_types() {
                 println!("{t:<22} {d}");
@@ -393,6 +448,10 @@ async fn real_main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn cluster_token() -> Option<String> {
+    std::env::var("DATAKILN_CLUSTER_TOKEN").ok().filter(|t| !t.is_empty())
 }
 
 async fn register(ctx: &datafusion::prelude::SessionContext, name: &str, path: &str) -> Result<()> {

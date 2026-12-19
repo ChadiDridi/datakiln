@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/kiln-spec", "crates/kiln-engine", "crates/kiln-server", "crates/datakiln"]
+members = ["crates/kiln-spec", "crates/kiln-engine", "crates/kiln-server", "crates/kiln-dist", "crates/datakiln"]
 
 [workspace.package]
 version = "0.0.1"
@@ -13,6 +13,7 @@ rust-version = "1.95"
 kiln-spec = { path = "crates/kiln-spec" }
 kiln-engine = { path = "crates/kiln-engine" }
 kiln-server = { path = "crates/kiln-server" }
+kiln-dist = { path = "crates/kiln-dist" }
 datafusion = { version = "55", default-features = false, features = ["parquet", "compression", "nested_expressions", "datetime_expressions", "string_expressions", "unicode_expressions", "regex_expressions", "crypto_expressions", "math_expressions", "array_expressions", "sql"] }
 arrow = { version = "59", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "sync", "time", "signal"] }

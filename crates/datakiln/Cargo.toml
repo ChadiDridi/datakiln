@@ -19,6 +19,7 @@ studio = ["kiln-server/studio"]
 kiln-spec.workspace = true
 kiln-engine.workspace = true
 kiln-server.workspace = true
+kiln-dist.workspace = true
 datafusion.workspace = true
 tokio.workspace = true
 clap.workspace = true
