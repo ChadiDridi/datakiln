@@ -17,7 +17,7 @@ cargo build --release
 bench/run.sh 10000000 /path/to/work_dir
 ```
 
-### 2026-12-19, commit after e5bdb13, laptop
+### 2026-12-19, code at commit e5bdb13, laptop
 
 Hardware: Intel Core i7-1355U (10 cores, 12 threads), 32 GB RAM, NVMe, Linux 6.8. The
 machine was running other workloads (load average about 14 during the runs), so these
