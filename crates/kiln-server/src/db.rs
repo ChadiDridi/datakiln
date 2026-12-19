@@ -1,8 +1,9 @@
 //! Metadata store: SQLite in the server's data directory.
 //!
 //! Calls are short and synchronous; the connection sits behind a mutex and no lock is held
-//! across an `.await`. The `runs` table already carries `claimed_by` and `lease_until` so
-//! several workers can share the queue later without a schema change.
+//! across an `.await`. Several processes on one host may open the same file (WAL mode, busy
+//! timeout); the run queue coordinates them with leases (see `runner`). Do not put the file
+//! on a network filesystem: SQLite's locking is not reliable there.
 
 use crate::error::ApiError;
 use rusqlite::Connection;
@@ -72,7 +73,8 @@ CREATE TABLE IF NOT EXISTS runs (
     error       TEXT,
     report      TEXT,
     claimed_by  TEXT,
-    lease_until TEXT
+    lease_until TEXT,
+    cancel_requested INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS runs_status ON runs (status, id);
 CREATE INDEX IF NOT EXISTS runs_pipeline ON runs (pipeline, id);
@@ -133,6 +135,17 @@ impl Db {
         conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
             .map_err(ApiError::db)?;
         conn.execute_batch(SCHEMA).map_err(ApiError::db)?;
+        // Columns added after the first release.
+        let has_cancel: bool = conn
+            .query_row("SELECT count(*) FROM pragma_table_info('runs') WHERE name = 'cancel_requested'", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .map_err(ApiError::db)?
+            > 0;
+        if !has_cancel {
+            conn.execute_batch("ALTER TABLE runs ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0")
+                .map_err(ApiError::db)?;
+        }
         Ok(Self(Mutex::new(conn)))
     }
 

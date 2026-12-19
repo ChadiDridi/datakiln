@@ -1,35 +1,74 @@
 //! Run queue, executor and scheduler.
 //!
-//! Runs are rows in `runs`. The executor claims queued runs (at most one running run per
-//! pipeline, so incremental windows are never read twice) up to `max_concurrent_runs`, and
-//! records status, rows, report and logs. The scheduler turns due cron schedules into
-//! queued runs.
+//! Runs are rows in `runs`. Any number of processes may share one data directory (one
+//! `datakiln serve` and several `datakiln worker`s on the same host): each claims queued
+//! runs in an immediate transaction, at most one running run per pipeline across all of
+//! them (so incremental windows are never read twice), up to its `max_concurrent_runs`.
+//!
+//! A claimed run holds a lease that its process renews every third of the lease. A run
+//! whose lease expired (its process died or hung) is marked failed by whichever process
+//! looks next; a process that lost its lease stops the run before commit and never
+//! overwrites the row. Cancelling a running run sets a flag that the renewal reads; the run
+//! stops if it has not started committing.
+//!
+//! The scheduler turns due cron schedules into queued runs with a compare-and-set on the
+//! schedule's next time, so several schedulers fire each occurrence once.
 
 use crate::AppState;
 use crate::db::{now, ts};
 use crate::error::{ApiError, ApiResult};
 use kiln_spec::PipelineSpec;
-use rusqlite::OptionalExtension;
+use rusqlite::{OptionalExtension, TransactionBehavior};
 use std::sync::Arc;
 
-/// Runs left `running` by a previous process cannot finish: mark them failed.
+/// Marks runs whose lease has expired as failed. Returns how many.
+fn reap(c: &rusqlite::Connection) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE runs SET status = 'failed', finished_at = ?1, \
+         error = 'the process running it stopped (its lease expired); outputs were committed only if every sink had committed' \
+         WHERE status = 'running' AND (lease_until IS NULL OR lease_until < ?1)",
+        [now()],
+    )
+}
+
+/// At startup: fail runs whose process is gone. Runs of live processes keep their leases.
 pub fn recover(state: &AppState) -> ApiResult<()> {
-    let n = state.db.with(|c| {
-        c.execute(
-            "UPDATE runs SET status = 'failed', finished_at = ?1, error = 'the server stopped during the run' \
-             WHERE status = 'running'",
-            [now()],
-        )
-    })?;
+    let n = state.db.with(|c| reap(c))?;
     if n > 0 {
         eprintln!("marked {n} interrupted run(s) as failed");
     }
     Ok(())
 }
 
+/// Starts the executor (unless `max_concurrent_runs` is 0) and the scheduler.
 pub fn start(state: AppState) {
-    tokio::spawn(executor(state.clone()));
+    if state.config.max_concurrent_runs > 0 {
+        tokio::spawn(executor(state.clone()));
+    }
     tokio::spawn(scheduler(state));
+}
+
+/// Starts the executor only: `datakiln worker`.
+pub fn start_worker(state: AppState) {
+    tokio::spawn(executor(state));
+}
+
+fn insert_run(
+    c: &rusqlite::Connection,
+    pipeline: &str,
+    params: &str,
+    trigger: &str,
+    by: &str,
+) -> rusqlite::Result<Option<i64>> {
+    let version: Option<i64> =
+        c.query_row("SELECT version FROM pipelines WHERE name = ?1", [pipeline], |r| r.get(0)).optional()?;
+    let Some(version) = version else { return Ok(None) };
+    c.execute(
+        "INSERT INTO runs (pipeline, version, status, trigger, params, created_at, created_by) \
+         VALUES (?1, ?2, 'queued', ?3, ?4, ?5, ?6)",
+        (pipeline, version, trigger, params, now(), by),
+    )?;
+    Ok(Some(c.last_insert_rowid()))
 }
 
 /// Inserts a queued run of the pipeline's current version.
@@ -40,17 +79,8 @@ pub fn enqueue(
     trigger: &str,
     by: &str,
 ) -> ApiResult<i64> {
-    let id = state.db.with(|c| {
-        let version: Option<i64> =
-            c.query_row("SELECT version FROM pipelines WHERE name = ?1", [pipeline], |r| r.get(0)).optional()?;
-        let Some(version) = version else { return Ok(None) };
-        c.execute(
-            "INSERT INTO runs (pipeline, version, status, trigger, params, created_at, created_by) \
-             VALUES (?1, ?2, 'queued', ?3, ?4, ?5, ?6)",
-            (pipeline, version, trigger, serde_json::Value::Object(params.clone()).to_string(), now(), by),
-        )?;
-        Ok(Some(c.last_insert_rowid()))
-    })?;
+    let params = serde_json::Value::Object(params.clone()).to_string();
+    let id = state.db.with(|c| insert_run(c, pipeline, &params, trigger, by))?;
     let id = id.ok_or_else(|| ApiError::not_found(format!("pipeline `{pipeline}`")))?;
     state.wake.notify_one();
     Ok(id)
@@ -65,7 +95,7 @@ async fn executor(state: AppState) {
                 let state = state.clone();
                 tokio::spawn(async move {
                     let id = run.id;
-                    // A panic in a run must not leave it `running` forever.
+                    // A panic in a run must not leave it `running` until its lease expires.
                     let result = tokio::spawn(execute(state.clone(), run)).await;
                     if let Err(e) = result {
                         finish(&state, id, Err(format!("the run crashed: {e}")));
@@ -76,6 +106,7 @@ async fn executor(state: AppState) {
             }
             Ok(None) => {
                 drop(permit);
+                // Other processes cannot wake this one: poll every tick.
                 let _ = tokio::time::timeout(state.config.tick, state.wake.notified()).await;
             }
             Err(e) => {
@@ -93,10 +124,20 @@ struct Claimed {
     params: String,
 }
 
+fn lease_end(state: &AppState) -> String {
+    ts(chrono::Utc::now() + chrono::Duration::from_std(state.config.lease).unwrap_or(chrono::Duration::seconds(30)))
+}
+
 fn claim(state: &AppState) -> ApiResult<Option<Claimed>> {
-    let lease = ts(chrono::Utc::now() + chrono::Duration::hours(24));
+    let lease = lease_end(state);
     state.db.with(|c| {
-        let tx = c.transaction()?;
+        // Immediate: take the write lock before reading, so two processes never pick the
+        // same run (a deferred transaction would also fail with SQLITE_BUSY on upgrade).
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let reaped = reap(&tx)?;
+        if reaped > 0 {
+            eprintln!("marked {reaped} run(s) with an expired lease as failed");
+        }
         let next: Option<(i64, String, i64, String)> = tx
             .query_row(
                 "SELECT r.id, r.pipeline, r.version, r.params FROM runs r WHERE r.status = 'queued' \
@@ -106,7 +147,10 @@ fn claim(state: &AppState) -> ApiResult<Option<Claimed>> {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        let Some((id, pipeline, version, params)) = next else { return Ok(None) };
+        let Some((id, pipeline, version, params)) = next else {
+            tx.commit()?;
+            return Ok(None);
+        };
         tx.execute(
             "UPDATE runs SET status = 'running', started_at = ?1, claimed_by = ?2, lease_until = ?3 WHERE id = ?4",
             (now(), &state.instance, &lease, id),
@@ -121,8 +165,71 @@ fn claim(state: &AppState) -> ApiResult<Option<Claimed>> {
     })
 }
 
+enum Renewal {
+    Held,
+    CancelRequested,
+    Lost,
+}
+
+fn renew(state: &AppState, id: i64) -> ApiResult<Renewal> {
+    let lease = lease_end(state);
+    let row: Option<i64> = state.db.with(|c| {
+        c.query_row(
+            "UPDATE runs SET lease_until = ?1 WHERE id = ?2 AND claimed_by = ?3 AND status = 'running' \
+             RETURNING cancel_requested",
+            (&lease, id, &state.instance),
+            |r| r.get(0),
+        )
+        .optional()
+    })?;
+    Ok(match row {
+        None => Renewal::Lost,
+        Some(0) => Renewal::Held,
+        Some(_) => Renewal::CancelRequested,
+    })
+}
+
+/// Renews the lease of run `id` until aborted; publishes a reason to stop when the run is
+/// cancelled or the lease is lost.
+async fn heartbeat(state: AppState, id: i64, stop: tokio::sync::watch::Sender<Option<String>>) {
+    let every = state.config.lease / 3;
+    loop {
+        tokio::time::sleep(every).await;
+        let (reason, lost) = match renew(&state, id) {
+            Ok(Renewal::Held) => continue,
+            Ok(Renewal::CancelRequested) => ("cancelled by a user", false),
+            Ok(Renewal::Lost) => ("this process lost the run's lease", true),
+            // A busy database is transient; the lease outlasts a few failed renewals.
+            Err(_) => continue,
+        };
+        if stop.borrow().is_none() {
+            state.db.log(id, "warn", &format!("stopping: {reason}"));
+            let _ = stop.send(Some(reason.to_string()));
+        }
+        if lost {
+            return;
+        }
+        // Cancelled: keep the lease while the run stops.
+    }
+}
+
+/// Completes with the reason once `rx` carries one.
+async fn stopped(mut rx: tokio::sync::watch::Receiver<Option<String>>) -> String {
+    loop {
+        let current = rx.borrow().clone();
+        if let Some(reason) = current {
+            return reason;
+        }
+        if rx.changed().await.is_err() {
+            return std::future::pending().await;
+        }
+    }
+}
+
 async fn execute(state: AppState, run: Claimed) {
     let id = run.id;
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    let beat = tokio::spawn(heartbeat(state.clone(), id, tx));
     let result = async {
         let spec = PipelineSpec::from_yaml(&run.spec).map_err(|e| e.to_string())?;
         let params: serde_json::Map<String, serde_json::Value> =
@@ -136,9 +243,10 @@ async fn execute(state: AppState, run: Claimed) {
             state.db.log(id, "warn", &w.to_string());
         }
         state.db.log(id, "info", &format!("running sinks: {}", compiled.sink_steps().join(", ")));
-        compiled.run().await.map_err(|e| e.to_string())
+        compiled.run_until(stopped(rx)).await.map_err(|e| e.to_string())
     }
     .await;
+    beat.abort();
     if let Ok(report) = &result {
         for s in &report.sinks {
             state.db.log(id, "info", &format!("sink `{}`: {} rows in {} ms", s.step, s.rows, s.millis));
@@ -152,15 +260,23 @@ pub fn params_to_strings(params: &serde_json::Map<String, serde_json::Value>) ->
 }
 
 fn finish(state: &AppState, id: i64, result: Result<kiln_engine::RunReport, String>) {
-    let (status, rows, report, error) = match &result {
-        Ok(r) => ("succeeded", Some(r.total_rows() as i64), serde_json::to_string(r).ok(), None),
-        Err(e) => ("failed", None, None, Some(e.clone())),
-    };
-    if let Some(e) = &error {
-        state.db.log(id, "error", e);
-    }
-    let _ = state.db.with(|c| {
-        let tx = c.transaction()?;
+    let outcome = state.db.with(|c| {
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Only the holder of a running run may finish it: after a lost lease, the row
+        // already says failed and stays that way.
+        let cancel: Option<i64> = tx
+            .query_row(
+                "SELECT cancel_requested FROM runs WHERE id = ?1 AND claimed_by = ?2 AND status = 'running'",
+                (id, &state.instance),
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(cancel) = cancel else { return Ok(false) };
+        let (status, rows, report, error) = match &result {
+            Ok(r) => ("succeeded", Some(r.total_rows() as i64), serde_json::to_string(r).ok(), None),
+            Err(e) if cancel != 0 => ("cancelled", None, None, Some(e.clone())),
+            Err(e) => ("failed", None, None, Some(e.clone())),
+        };
         tx.execute(
             "UPDATE runs SET status = ?1, finished_at = ?2, rows = ?3, report = ?4, error = ?5, lease_until = NULL \
              WHERE id = ?6",
@@ -169,8 +285,22 @@ fn finish(state: &AppState, id: i64, result: Result<kiln_engine::RunReport, Stri
         if let Ok(r) = &result {
             record_lineage(&tx, id, r)?;
         }
-        tx.commit()
+        tx.commit()?;
+        Ok(true)
     });
+    match (outcome, &result) {
+        (Ok(true), Err(e)) => state.db.log(id, "error", e),
+        (Ok(true), Ok(_)) => {}
+        (Ok(false), _) => state.db.log(
+            id,
+            "error",
+            &format!(
+                "the run finished ({}) after its lease was lost; its status was left unchanged",
+                if result.is_ok() { "outputs committed" } else { "failed" }
+            ),
+        ),
+        (Err(e), _) => eprintln!("run {id}: could not record the result: {}", e.message),
+    }
 }
 
 /// Datasets read and written by a succeeded run.
@@ -210,26 +340,185 @@ async fn scheduler(state: AppState) {
     }
 }
 
-fn fire_due(state: &AppState) -> ApiResult<()> {
+fn fire_due(state: &AppState) -> ApiResult<usize> {
     let now_t = chrono::Utc::now();
-    let due: Vec<(i64, String, String, String)> = state.db.with(|c| {
+    let due: Vec<(i64, String, String, String, String)> = state.db.with(|c| {
         let mut stmt = c.prepare(
-            "SELECT id, pipeline, cron, params FROM schedules WHERE enabled = 1 AND next_at <= ?1 ORDER BY id",
+            "SELECT id, pipeline, cron, params, next_at FROM schedules WHERE enabled = 1 AND next_at <= ?1 ORDER BY id",
         )?;
-        let rows = stmt.query_map([ts(now_t)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        let rows = stmt.query_map([ts(now_t)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
         rows.collect()
     })?;
-    for (id, pipeline, cron, params) in due {
-        let params: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&params).unwrap_or_default();
+    let mut fired = 0;
+    for (id, pipeline, cron, params, due_at) in due {
         // A missed window fires once, then the schedule moves to its next time after now.
-        let run = enqueue(state, &pipeline, &params, "schedule", "scheduler").ok();
         let next = next_occurrence(&cron, now_t).map(ts).unwrap_or_else(|_| "9999".into());
-        state.db.with(|c| {
-            c.execute(
-                "UPDATE schedules SET next_at = ?1, last_run_id = coalesce(?2, last_run_id) WHERE id = ?3",
-                (next, run, id),
-            )
+        let run = state.db.with(|c| {
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            // Compare-and-set: another scheduler may have fired this occurrence already.
+            let won =
+                tx.execute("UPDATE schedules SET next_at = ?1 WHERE id = ?2 AND next_at = ?3", (&next, id, &due_at))?;
+            if won == 0 {
+                return Ok(None);
+            }
+            let run = insert_run(&tx, &pipeline, &params, "schedule", "scheduler")?;
+            if let Some(r) = run {
+                tx.execute("UPDATE schedules SET last_run_id = ?1 WHERE id = ?2", (r, id))?;
+            }
+            tx.commit()?;
+            Ok(run)
         })?;
+        if run.is_some() {
+            fired += 1;
+            state.wake.notify_one();
+        }
     }
-    Ok(())
+    Ok(fired)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ServerConfig;
+
+    fn open(dir: &std::path::Path) -> AppState {
+        unsafe { std::env::set_var("DATAKILN_ADMIN_PASSWORD", "runner-tests-password") };
+        let mut cfg = ServerConfig::new(dir.to_path_buf());
+        cfg.lease = std::time::Duration::from_secs(30);
+        AppState::open(cfg).unwrap()
+    }
+
+    fn add_pipelines(st: &AppState, n: usize) {
+        st.db
+            .with(|c| {
+                for i in 0..n {
+                    let name = format!("p{i}");
+                    c.execute(
+                        "INSERT INTO pipelines (name, version, spec, updated_at, updated_by) VALUES (?1, 1, '', '', '')",
+                        [&name],
+                    )?;
+                    c.execute(
+                        "INSERT INTO pipeline_versions (name, version, spec, created_at, created_by) VALUES (?1, 1, 'x', '', '')",
+                        [&name],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn status(st: &AppState, id: i64) -> String {
+        st.db.with(|c| c.query_row("SELECT status FROM runs WHERE id = ?1", [id], |r| r.get(0))).unwrap()
+    }
+
+    #[test]
+    fn two_processes_never_claim_the_same_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = open(tmp.path());
+        let b = open(tmp.path());
+        add_pipelines(&a, 200);
+        for i in 0..200 {
+            enqueue(&a, &format!("p{i}"), &Default::default(), "manual", "t").unwrap();
+        }
+        let start = Arc::new(std::sync::Barrier::new(2));
+        let grab = |st: AppState| {
+            let start = start.clone();
+            std::thread::spawn(move || {
+                start.wait();
+                let mut got = Vec::new();
+                while let Some(r) = claim(&st).unwrap() {
+                    got.push(r.id);
+                    // Executors do work between claims; without it one process can take
+                    // every lock while the other waits in SQLite's busy handler.
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                got
+            })
+        };
+        let (ta, tb) = (grab(a.clone()), grab(b.clone()));
+        let (ga, gb) = (ta.join().unwrap(), tb.join().unwrap());
+        let mut all: Vec<i64> = ga.iter().chain(&gb).copied().collect();
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), 200, "every run claimed exactly once");
+        assert_eq!(ga.len() + gb.len(), 200, "no run claimed twice");
+        assert!(!ga.is_empty() && !gb.is_empty(), "both processes claimed runs: {} and {}", ga.len(), gb.len());
+    }
+
+    #[test]
+    fn expired_leases_are_reaped_and_live_ones_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = open(tmp.path());
+        add_pipelines(&st, 2);
+        let dead = enqueue(&st, "p0", &Default::default(), "manual", "t").unwrap();
+        let live = enqueue(&st, "p1", &Default::default(), "manual", "t").unwrap();
+        let past = ts(chrono::Utc::now() - chrono::Duration::seconds(5));
+        let future = ts(chrono::Utc::now() + chrono::Duration::seconds(60));
+        st.db
+            .with(|c| {
+                c.execute(
+                    "UPDATE runs SET status = 'running', claimed_by = 'gone', lease_until = ?1 WHERE id = ?2",
+                    (&past, dead),
+                )?;
+                c.execute(
+                    "UPDATE runs SET status = 'running', claimed_by = 'other', lease_until = ?1 WHERE id = ?2",
+                    (&future, live),
+                )
+            })
+            .unwrap();
+        // A second process starting must not fail the first one's live run.
+        let _other = open(tmp.path());
+        assert_eq!(status(&st, dead), "failed");
+        assert_eq!(status(&st, live), "running");
+    }
+
+    #[test]
+    fn a_late_finish_after_a_lost_lease_changes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = open(tmp.path());
+        add_pipelines(&st, 1);
+        let id = enqueue(&st, "p0", &Default::default(), "manual", "t").unwrap();
+        let run = claim(&st).unwrap().unwrap();
+        assert_eq!(run.id, id);
+        assert!(matches!(renew(&st, id).unwrap(), Renewal::Held));
+        // Another process reaped it meanwhile.
+        st.db.with(|c| c.execute("UPDATE runs SET status = 'failed', error = 'reaped' WHERE id = ?1", [id])).unwrap();
+        assert!(matches!(renew(&st, id).unwrap(), Renewal::Lost));
+        let report = kiln_engine::RunReport {
+            pipeline: "p0".into(),
+            run_id: "r".into(),
+            millis: 1,
+            sources: vec![],
+            sinks: vec![],
+            dropped: vec![],
+        };
+        finish(&st, id, Ok(report));
+        assert_eq!(status(&st, id), "failed");
+        let err: String =
+            st.db.with(|c| c.query_row("SELECT error FROM runs WHERE id = ?1", [id], |r| r.get(0))).unwrap();
+        assert_eq!(err, "reaped");
+    }
+
+    #[test]
+    fn two_schedulers_fire_an_occurrence_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = open(tmp.path());
+        let b = open(tmp.path());
+        add_pipelines(&a, 1);
+        let past = ts(chrono::Utc::now() - chrono::Duration::seconds(1));
+        a.db.with(|c| {
+            c.execute(
+                "INSERT INTO schedules (pipeline, cron, params, enabled, next_at, created_at, created_by) \
+                 VALUES ('p0', '0 0 * * *', '{}', 1, ?1, '', '')",
+                [&past],
+            )
+        })
+        .unwrap();
+        let (ta, tb) =
+            (std::thread::spawn(move || fire_due(&a).unwrap()), std::thread::spawn(move || fire_due(&b).unwrap()));
+        assert_eq!(ta.join().unwrap() + tb.join().unwrap(), 1);
+        let st = open(tmp.path());
+        let runs: i64 = st.db.with(|c| c.query_row("SELECT count(*) FROM runs", [], |r| r.get(0))).unwrap();
+        assert_eq!(runs, 1);
+    }
 }

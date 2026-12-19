@@ -100,7 +100,9 @@ when the server sends compiled pipelines to workers.
 - [x] Server hardening: binds 127.0.0.1 by default, file paths confined to data roots
       (tested with `..`, absolute paths and symbolic links), read-only SQL (tested: DDL,
       DML, COPY, SET, file URLs refused), `${env.}` refused in server connections
-- [ ] LDAP / OIDC sign-in, login rate limiting, cancelling running runs
+- [x] Cancelling running runs: stops before commit, nothing committed (tested, also across
+      processes)
+- [ ] LDAP / OIDC sign-in, login rate limiting
 - [x] Studio (React, React Flow; embedded with `--features studio`): pipeline canvas with
       reject edges, step palette, step configuration, schemas on every port after
       validation, preview, save with versions, runs with logs, schedules, catalog, SQL
@@ -109,7 +111,12 @@ when the server sends compiled pipelines to workers.
 
 ### Phase 4: enterprise on premises
 
-- [ ] Postgres metadata store and several workers sharing a queue with leases
+- [x] Several workers sharing a queue with leases (`datakiln worker`, same host and data
+      directory): immediate-transaction claims, 30 s leases renewed every 10 s, expired
+      leases reaped, late finishes ignored, schedules fired once by compare-and-set
+      (tested: 200 runs claimed by two processes, none twice; real processes: 12 runs over
+      two workers, a worker killed with SIGKILL had its run failed after its lease)
+- [ ] Postgres metadata store, for workers on several hosts
 - [x] Postgres wire protocol endpoint for BI tools (`serve --pg-bind`): sign-in with a
       Datakiln editor's password or API token, read-only (tested with a real client:
       DDL, DML, COPY refused; prepared statements work); lakehouse tables refreshed every

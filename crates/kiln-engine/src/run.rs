@@ -83,21 +83,38 @@ impl Compiled {
     /// Runs every sink concurrently into staging, then commits all of them. If any sink
     /// fails, nothing is committed and staging is removed.
     pub async fn run(&self) -> Result<RunReport, EngineError> {
-        let result = self.run_sinks().await;
+        self.run_until(std::future::pending::<String>()).await
+    }
+
+    /// Like [`run`](Self::run), but stops when `stop` completes (with the reason) while the
+    /// sinks are still writing to staging: nothing is committed. Once the commits have
+    /// started, `stop` is ignored so a run is never left half committed by a stop.
+    pub async fn run_until(&self, stop: impl std::future::Future<Output = String>) -> Result<RunReport, EngineError> {
+        let result = self.run_sinks(stop).await;
         if let Some(dir) = &self.run_scratch {
             let _ = std::fs::remove_dir_all(dir);
         }
         result
     }
 
-    async fn run_sinks(&self) -> Result<RunReport, EngineError> {
+    async fn run_sinks(&self, stop: impl std::future::Future<Output = String>) -> Result<RunReport, EngineError> {
         let start = Instant::now();
         let futures = self.sinks.iter().map(|s| async move {
             let t = Instant::now();
             let rows = s.write_staged().await;
             (rows, t.elapsed().as_millis())
         });
-        let results = futures::future::join_all(futures).await;
+        let staging = Box::pin(futures::future::join_all(futures));
+        let results = match futures::future::select(staging, Box::pin(stop)).await {
+            futures::future::Either::Left((results, _)) => results,
+            futures::future::Either::Right((reason, staging)) => {
+                // Dropping the writes cancels their tasks before staging is removed.
+                drop(staging);
+                tokio::task::yield_now().await;
+                self.sinks.iter().for_each(|s| s.abort());
+                return Err(EngineError::Other(format!("stopped before commit, nothing was committed: {reason}")));
+            }
+        };
 
         let mut reports = Vec::new();
         let mut first_err = None;

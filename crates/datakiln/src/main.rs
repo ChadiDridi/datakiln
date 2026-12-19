@@ -94,12 +94,28 @@ enum Command {
         /// Lakehouse location (directory or s3://bucket/prefix). Default: <data-dir>/warehouse.
         #[arg(long, env = "DATAKILN_WAREHOUSE")]
         warehouse: Option<String>,
-        /// Runs executed at the same time.
+        /// Runs executed at the same time by this process; 0 leaves runs to `datakiln worker`s.
         #[arg(long, default_value_t = 2)]
         max_runs: usize,
         /// Also serve read-only SQL over the PostgreSQL protocol here (e.g. 127.0.0.1:5433).
         #[arg(long, env = "DATAKILN_PG_BIND")]
         pg_bind: Option<std::net::SocketAddr>,
+        #[command(flatten)]
+        engine: EngineArgs,
+    },
+    /// Execute queued runs of a server's data directory (same host as `datakiln serve`).
+    Worker {
+        #[arg(long, env = "DATAKILN_DATA_DIR", default_value = "datakiln-data")]
+        data_dir: PathBuf,
+        /// Same as the server's.
+        #[arg(long = "data-root", value_name = "DIR")]
+        data_roots: Vec<PathBuf>,
+        /// Same as the server's.
+        #[arg(long, env = "DATAKILN_WAREHOUSE")]
+        warehouse: Option<String>,
+        /// Runs executed at the same time by this worker.
+        #[arg(long, default_value_t = 2)]
+        max_runs: usize,
         #[command(flatten)]
         engine: EngineArgs,
     },
@@ -272,6 +288,17 @@ async fn real_main() -> Result<()> {
             cfg.pg_bind = pg_bind;
             cfg.engine = engine.options()?;
             kiln_server::serve(cfg).await.map_err(|e| anyhow!("{e}"))?;
+        }
+        Command::Worker { data_dir, data_roots, warehouse, max_runs, engine } => {
+            if max_runs == 0 {
+                bail!("--max-runs must be at least 1 for a worker");
+            }
+            let mut cfg = kiln_server::ServerConfig::new(data_dir);
+            cfg.data_roots = data_roots;
+            cfg.warehouse = warehouse;
+            cfg.max_concurrent_runs = max_runs;
+            cfg.engine = engine.options()?;
+            kiln_server::work(cfg).await.map_err(|e| anyhow!("{e}"))?;
         }
         Command::Validate { spec, params, warehouse, json } => {
             let c = load(&spec, &params, &warehouse, &EngineOptions::default(), false).await?;

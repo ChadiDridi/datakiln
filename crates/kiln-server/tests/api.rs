@@ -20,6 +20,7 @@ struct T {
 fn config(dir: &std::path::Path) -> ServerConfig {
     let mut c = ServerConfig::new(dir.to_path_buf());
     c.tick = Duration::from_millis(100);
+    c.lease = Duration::from_millis(900);
     c
 }
 
@@ -375,4 +376,50 @@ async fn interrupted_runs_fail_on_restart() {
         call(&app, "POST", "/api/login", None, Some(json!({ "name": "admin", "password": ADMIN_PASSWORD }))).await;
     let (_, run) = call(&app, "GET", "/api/runs/1", v["token"].as_str(), None).await;
     assert_eq!(run["status"], "failed", "{run}");
+}
+
+const ENDLESS: &str = r#"
+apiVersion: datakiln.io/v1
+kind: Pipeline
+metadata: { name: endless }
+steps:
+  - { id: raw, type: source.csv, config: { path: in.csv } }
+  - id: many
+    type: transform.sql
+    inputs: { raw: raw }
+    config: { query: "SELECT r.id, g.value FROM raw r CROSS JOIN generate_series(1, 2000000000) AS g" }
+  - { id: out, type: sink.csv, input: many, config: { path: endless_out } }
+"#;
+
+#[tokio::test]
+async fn cancelling_a_running_run_commits_nothing() {
+    let t = setup().await;
+    let files = t.tmp.path().join("files");
+    std::fs::write(files.join("in.csv"), "id\n1\n").unwrap();
+    let (s, v) = t.admin("PUT", "/api/pipelines/endless", Some(json!({ "yaml": ENDLESS }))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (_, run) = t.admin("POST", "/api/pipelines/endless/runs", None).await;
+    let id = run["id"].as_i64().unwrap();
+    for _ in 0..100 {
+        let (_, v) = t.admin("GET", &format!("/api/runs/{id}"), None).await;
+        if v["status"] == "running" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (s, v) = t.admin("POST", &format!("/api/runs/{id}/cancel"), None).await;
+    assert_eq!(
+        (s, v["status"].as_str(), v["cancel_requested"].as_bool()),
+        (StatusCode::OK, Some("running"), Some(true)),
+        "{v}"
+    );
+    let run = t.wait_run(id).await;
+    assert_eq!(run["status"], "cancelled", "{run}");
+    assert!(run["error"].as_str().unwrap().contains("nothing was committed"), "{run}");
+    assert!(!files.join("endless_out").exists());
+    let leftovers: Vec<_> = std::fs::read_dir(&files).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(leftovers, [std::ffi::OsString::from("in.csv")], "staging removed");
+    let (s, _) = t.admin("POST", &format!("/api/runs/{id}/cancel"), None).await;
+    assert_eq!(s, StatusCode::CONFLICT);
 }

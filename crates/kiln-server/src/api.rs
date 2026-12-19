@@ -524,7 +524,7 @@ async fn start_run(State(st): State<AppState>, user: User, Path(name): Path<Stri
 }
 
 const RUN_COLS: &str = "id, pipeline, version, status, trigger, params, created_at, created_by, started_at, \
-                        finished_at, rows, error, report";
+                        finished_at, rows, error, report, claimed_by, cancel_requested";
 
 fn run_row(r: &rusqlite::Row) -> rusqlite::Result<Value> {
     let params: String = r.get(5)?;
@@ -537,6 +537,7 @@ fn run_row(r: &rusqlite::Row) -> rusqlite::Result<Value> {
         "started_at": r.get::<_, Option<String>>(8)?, "finished_at": r.get::<_, Option<String>>(9)?,
         "rows": r.get::<_, Option<i64>>(10)?, "error": r.get::<_, Option<String>>(11)?,
         "report": report.and_then(|r| serde_json::from_str::<Value>(&r).ok()),
+        "claimed_by": r.get::<_, Option<String>>(13)?, "cancel_requested": r.get::<_, i64>(14)? != 0,
     }))
 }
 
@@ -580,16 +581,21 @@ async fn run_logs(State(st): State<AppState>, _user: User, Path(id): Path<i64>) 
     Ok(Json(json!(logs)))
 }
 
+/// Queued runs are cancelled at once. Running runs are asked to stop: the run's process
+/// sees the request at its next lease renewal and stops it if it has not started
+/// committing (then it ends `cancelled`, with nothing committed); otherwise it finishes.
 async fn cancel_run(State(st): State<AppState>, user: User, Path(id): Path<i64>) -> J {
     user.require(Role::Editor)?;
     let n = st.db.with(|c| {
-        c.execute(
+        let queued = c.execute(
             "UPDATE runs SET status = 'cancelled', finished_at = ?1 WHERE id = ?2 AND status = 'queued'",
             (now(), id),
-        )
+        )?;
+        let running = c.execute("UPDATE runs SET cancel_requested = 1 WHERE id = ?1 AND status = 'running'", [id])?;
+        Ok(queued + running)
     })?;
     if n == 0 {
-        return Err(ApiError::conflict("only queued runs can be cancelled"));
+        return Err(ApiError::conflict("only queued or running runs can be cancelled"));
     }
     st.db.audit(&user.name, "run.cancel", &id.to_string(), "")?;
     run_json(&st, id).map(Json)

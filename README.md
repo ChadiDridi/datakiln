@@ -1,17 +1,18 @@
 # Datakiln
 
 An open-source, on-premises data platform in Rust. Design data pipelines as readable YAML
-(and, soon, on a visual canvas), run them on a vectorized multi-core engine built on
+or on a visual canvas (the Studio), run them on a vectorized multi-core engine built on
 [Apache Arrow](https://arrow.apache.org/) and [Apache DataFusion](https://datafusion.apache.org/),
 store the results in open columnar formats and query them with SQL.
 
 The aim is a fast, open successor to Talend and Informatica for data integration, which also
 covers the core of what teams buy Snowflake or Databricks for, on their own servers.
 
-> **Status: early development (phase 1 of 5).** The engine and the command line work and are
-> tested. There is no server, web Studio, database connector or lakehouse table format yet.
-> See the [plan](docs/PLAN.md) for what exists and what comes next, and the
-> [architecture](docs/architecture/README.md) for the full design.
+> **Status: early development.** The engine, command line, server with workers, Studio,
+> Delta lakehouse, PostgreSQL (batch and CDC) and Kafka connectors work and are tested.
+> Distributed queries, container images and Iceberg are not built yet. The
+> [plan](docs/PLAN.md) lists what exists, how it was tested and what is missing; the
+> [architecture](docs/architecture/README.md) describes the full design.
 
 ## What works today
 
@@ -175,6 +176,20 @@ A step in a pipeline looks like this:
     config: { path: "${out_dir}/rejects/cast.csv", single_file: true }
 ```
 
+## Server, workers and Studio
+
+```sh
+cargo build --release --features studio      # embeds the Studio (needs npm ci && npm run build in studio/ first)
+DATAKILN_ADMIN_PASSWORD='choose-one' datakiln serve --data-dir /srv/datakiln
+# optional: more executors on the same host
+datakiln worker --data-dir /srv/datakiln --max-runs 4
+```
+
+The server listens on `127.0.0.1:7070`: REST API ([docs/api.md](docs/api.md)), the Studio
+(visual pipeline editor with previews on every port, runs and logs, schedules, catalog,
+SQL), users with roles and API tokens, encrypted connection secrets, cron schedules,
+an audit log, and read-only SQL over the PostgreSQL protocol for BI tools (`--pg-bind`).
+
 ## Performance
 
 Benchmarks live in [bench](bench/). Results are published with the hardware they ran on;
@@ -185,7 +200,9 @@ see [bench/RESULTS.md](bench/RESULTS.md).
 | Path | Content |
 |---|---|
 | [crates/kiln-spec](crates/kiln-spec) | Spec types, parameters, graph validation |
-| [crates/kiln-engine](crates/kiln-engine) | Compiler to DataFusion plans, steps, function library, staged sinks |
+| [crates/kiln-engine](crates/kiln-engine) | Compiler to DataFusion plans, steps, function library, staged sinks, connectors |
+| [crates/kiln-server](crates/kiln-server) | Server: REST API, metadata, run queue and workers, scheduler, auth, PostgreSQL endpoint |
+| [studio](studio) | The Studio web app (React, TypeScript) |
 | [crates/datakiln](crates/datakiln) | The `datakiln` command |
 | [examples](examples) | Example pipelines with data |
 | [bench](bench) | Benchmark scenarios |

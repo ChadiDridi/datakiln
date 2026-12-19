@@ -67,7 +67,7 @@ appear as strings in rows, so no digits are lost.
 | `GET /api/runs?pipeline=&status=&limit=` | | newest first: `[{id, pipeline, version, status, trigger, params, created_at, created_by, started_at, finished_at, rows, error, report}]` |
 | `GET /api/runs/{id}` | | one run; `report: {sources: [{step, dataset}], sinks: [{step, target, dataset, rows, rejects, millis}], dropped: [{step, rows}]}` |
 | `GET /api/runs/{id}/logs` | | `[{ts, level, message}]` |
-| `POST /api/runs/{id}/cancel` | | queued runs only |
+| `POST /api/runs/{id}/cancel` | | queued runs end `cancelled` at once; running runs get `cancel_requested: true` and stop before commit (below) |
 | `GET /api/schedules` | | `[{id, pipeline, cron, params, enabled, next_at, last_run_id, created_by}]` |
 | `POST /api/schedules` | `{pipeline, cron, params?}` | cron in UTC: five fields, or six with seconds first |
 | `PATCH /api/schedules/{id}` | `{enabled}` | |
@@ -81,8 +81,22 @@ A dataset id is `kind:name` or `kind:connection/name`: `file:/abs/path`,
 `check_failed` is true when a sink's `expect` bounds failed; such a run committed nothing.
 
 Run status: `queued`, `running`, `succeeded`, `failed`, `cancelled`. At most one run per
-pipeline runs at a time; `--max-runs` bounds the total. Runs left `running` by a stopped
-server are marked failed at the next start.
+pipeline runs at a time, across all processes.
+
+**Workers.** `datakiln worker --data-dir <same dir>` executes queued runs of a server's data
+directory; start the server with `--max-runs 0` to leave all runs to workers, or keep a
+few. Each process bounds its own runs with `--max-runs`. Workers must run on the same host
+as the server (they share the SQLite file, the master key and the watermark files) and get
+the same `--data-root` and `--warehouse`. A claimed run holds a 30-second lease renewed
+every 10 seconds. If its process dies, the run is marked failed once the lease expires
+(tested by killing a worker with SIGKILL: failed after about 30 s, nothing committed); it
+is not retried automatically. A killed process cannot remove its staging files: hidden
+`.<target>.dk-staging-*` entries next to file targets may remain and can be deleted.
+
+**Cancelling** a running run (`POST /api/runs/{id}/cancel`) sets `cancel_requested`. The
+run's process sees it within 10 seconds; if the run has not started committing, it stops,
+removes its staging and ends `cancelled` with nothing committed. A run already committing
+finishes normally.
 
 ## Connections and secrets
 
@@ -122,10 +136,9 @@ address or put TLS in front.
 
 ## Limits of this version
 
-- One server process; the run queue lives in SQLite. Several workers sharing a queue are
-  planned (phase 4); the `runs` table already records `claimed_by` and `lease_until`.
+- Server and workers share one SQLite file on one host. A metadata store in PostgreSQL,
+  for workers on several machines, is not built.
 - Pipelines submitted through the API can only read and write files under the data roots
   (`--data-root`, default `<data-dir>/files`). Lakehouse tables go to the server's
   warehouse.
 - No LDAP, OIDC or SSO yet; no rate limiting on login (passwords are hashed with Argon2id).
-- Running runs cannot be cancelled yet.

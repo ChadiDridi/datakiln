@@ -36,8 +36,11 @@ pub struct ServerConfig {
     /// Lakehouse location. Default: `<data_dir>/warehouse`.
     pub warehouse: Option<String>,
     pub engine: EngineOptions,
-    /// Runs executed at the same time.
+    /// Runs executed at the same time by this process; 0 runs none (API and scheduler only,
+    /// with `datakiln worker`s executing runs).
     pub max_concurrent_runs: usize,
+    /// How long a claimed run stays owned without renewal; renewed every third of it.
+    pub lease: std::time::Duration,
     /// How often the scheduler and the queue are checked.
     pub tick: std::time::Duration,
     /// Also serve the PostgreSQL wire protocol (read-only SQL for BI tools) here.
@@ -53,6 +56,7 @@ impl ServerConfig {
             warehouse: None,
             engine: EngineOptions::default(),
             max_concurrent_runs: 2,
+            lease: std::time::Duration::from_secs(30),
             tick: std::time::Duration::from_secs(1),
             pg_bind: None,
         }
@@ -215,4 +219,24 @@ pub async fn serve_postgres(state: AppState, addr: SocketAddr) -> std::io::Resul
 /// Starts the run executor and the scheduler (for tests that drive the router directly).
 pub fn start_background(state: &AppState) {
     runner::start(state.clone());
+}
+
+/// Starts only the run executor (for tests of several processes sharing a data directory).
+pub fn start_worker(state: &AppState) {
+    runner::start_worker(state.clone());
+}
+
+/// `datakiln worker`: executes queued runs of a data directory shared with `datakiln serve`
+/// on the same host, until the process is stopped.
+pub async fn work(config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
+    let state = AppState::open(config).map_err(|e| e.message)?;
+    eprintln!(
+        "datakiln worker {} executing up to {} run(s) from {}",
+        state.instance,
+        state.config.max_concurrent_runs,
+        state.config.data_dir.display()
+    );
+    runner::start_worker(state);
+    tokio::signal::ctrl_c().await?;
+    Ok(())
 }
