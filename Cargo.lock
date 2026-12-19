@@ -1975,6 +1975,7 @@ name = "kiln-engine"
 version = "0.0.1"
 dependencies = [
  "arrow",
+ "async-trait",
  "chrono",
  "datafusion",
  "futures",

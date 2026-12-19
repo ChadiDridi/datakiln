@@ -132,12 +132,18 @@ fn parse_kv(items: &[String], what: &str) -> Result<Vec<(String, String)>> {
         .collect()
 }
 
-async fn load(spec_path: &Path, params: &ParamArgs, engine: &EngineOptions) -> Result<Compiled> {
+async fn load(spec_path: &Path, params: &ParamArgs, engine: &EngineOptions, share: bool) -> Result<Compiled> {
     let text = std::fs::read_to_string(spec_path).with_context(|| format!("read {}", spec_path.display()))?;
     let spec = PipelineSpec::from_yaml(&text)?;
     let base_dir =
         spec_path.parent().map(Path::to_path_buf).filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| ".".into());
-    let opts = CompileOptions { base_dir, params: parse_kv(&params.params, "parameter")?, ..Default::default() };
+    let opts = CompileOptions {
+        base_dir,
+        params: parse_kv(&params.params, "parameter")?,
+        share,
+        scratch_dir: engine.scratch_dir.clone(),
+        ..Default::default()
+    };
     let compiled = compile(spec, new_session(engine)?, &opts).await?;
     for w in &compiled.warnings {
         eprintln!("warning: {w}");
@@ -156,7 +162,7 @@ async fn main() {
 async fn real_main() -> Result<()> {
     match Cli::parse().command {
         Command::Validate { spec, params, json } => {
-            let c = load(&spec, &params, &EngineOptions::default()).await?;
+            let c = load(&spec, &params, &EngineOptions::default(), false).await?;
             let schemas = c.schemas();
             if json {
                 let v: Vec<_> = schemas
@@ -181,7 +187,7 @@ async fn real_main() -> Result<()> {
         }
         Command::Run { spec, params, engine, json } => {
             let start = Instant::now();
-            let c = load(&spec, &params, &engine.options()?).await?;
+            let c = load(&spec, &params, &engine.options()?, true).await?;
             let report = c.run().await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -194,7 +200,7 @@ async fn real_main() -> Result<()> {
             }
         }
         Command::Preview { spec, port, limit, params, engine } => {
-            let c = load(&spec, &params, &engine.options()?).await?;
+            let c = load(&spec, &params, &engine.options()?, false).await?;
             let r = PortRef::parse(&port).map_err(|e| anyhow!(e))?;
             let df = match c.port(&r) {
                 Some(df) => df.clone(),

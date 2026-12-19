@@ -11,6 +11,7 @@ mod error;
 pub mod functions;
 mod run;
 mod session;
+mod shared;
 mod sink;
 mod steps;
 mod types;

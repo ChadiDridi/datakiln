@@ -28,6 +28,14 @@ impl Compiled {
     /// Runs every sink concurrently into staging, then commits all of them. If any sink
     /// fails, nothing is committed and staging is removed.
     pub async fn run(&self) -> Result<RunReport, EngineError> {
+        let result = self.run_sinks().await;
+        if let Some(dir) = &self.run_scratch {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        result
+    }
+
+    async fn run_sinks(&self) -> Result<RunReport, EngineError> {
         let start = Instant::now();
         let futures = self.sinks.iter().map(|s| async move {
             let t = Instant::now();

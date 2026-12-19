@@ -42,6 +42,9 @@ pub(crate) struct StepCtx<'a> {
     pub ctx: &'a SessionContext,
     pub reject_connected: bool,
     pub run_id: &'a str,
+    pub out_consumed: bool,
+    /// Present during runs: shares a subplan read by several plans.
+    pub shared: Option<&'a crate::shared::SharedFactory>,
 }
 
 pub(crate) struct Built {
@@ -623,6 +626,11 @@ fn route(
 ) -> R<Built> {
     let outputs = match policy {
         OnError::Reject => {
+            // `out` and `reject` both read `base`: compute it once.
+            let base = match sc.shared {
+                Some(f) if sc.out_consumed => f.wrap(sc.ctx, &format!("{}.base", sc.step.id), base).map_err(df_err)?,
+                _ => base,
+            };
             let good = base.clone().filter(ident(ERR).is_null()).and_then(|d| d.select(out_cols)).map_err(df_err)?;
             let mut rc = reject_cols;
             rc.push(lit(code).alias("__error_code"));

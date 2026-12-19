@@ -1,4 +1,5 @@
 use crate::EngineError;
+use crate::shared::SharedFactory;
 use crate::sink::SinkPlan;
 use crate::steps::{self, StepCtx};
 use datafusion::prelude::{DataFrame, SessionContext};
@@ -14,16 +15,24 @@ pub struct CompileOptions {
     pub params: Vec<(String, String)>,
     /// Identifies the run in staging file names.
     pub run_id: String,
+    /// Compute outputs read by several consumers once, spilling them to `scratch_dir`.
+    /// On for runs; off for validation and preview, which must stay lazy.
+    pub share: bool,
+    /// Parent of the run's scratch directory. Defaults to the OS temporary directory.
+    pub scratch_dir: Option<PathBuf>,
 }
 
 impl Default for CompileOptions {
     fn default() -> Self {
-        Self { base_dir: PathBuf::from("."), params: Vec::new(), run_id: new_run_id() }
+        Self { base_dir: PathBuf::from("."), params: Vec::new(), run_id: new_run_id(), share: true, scratch_dir: None }
     }
 }
 
+/// Unique per run, also for several runs started by one process in the same millisecond.
 pub(crate) fn new_run_id() -> String {
-    format!("{}-{}", chrono::Utc::now().format("%Y%m%dT%H%M%S%3f"), std::process::id())
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{}-{}-{seq}", chrono::Utc::now().format("%Y%m%dT%H%M%S%3f"), std::process::id())
 }
 
 /// A compiled pipeline: a DataFusion plan on every port, ready to preview or run.
@@ -36,6 +45,8 @@ pub struct Compiled {
     pub ports: IndexMap<PortRef, DataFrame>,
     pub warnings: Vec<Diagnostic>,
     pub(crate) sinks: Vec<SinkPlan>,
+    /// Scratch directory of this run, removed when the run ends.
+    pub(crate) run_scratch: Option<PathBuf>,
 }
 
 /// A column as shown to users: name, Arrow type, nullability.
@@ -91,6 +102,10 @@ pub async fn compile(spec: PipelineSpec, ctx: SessionContext, opts: &CompileOpti
     let mut diags = Vec::new();
     let mut failed: IndexSet<String> = IndexSet::new();
     let mut sources: Vec<(String, PathBuf)> = Vec::new();
+    let run_scratch = opts
+        .share
+        .then(|| opts.scratch_dir.clone().unwrap_or_else(std::env::temp_dir).join(format!("datakiln-{}", opts.run_id)));
+    let shared = run_scratch.clone().map(SharedFactory::new);
 
     for &i in &graph.topo_order {
         let step = &spec.steps[i];
@@ -127,11 +142,25 @@ pub async fn compile(spec: PipelineSpec, ctx: SessionContext, opts: &CompileOpti
             ctx: &ctx,
             reject_connected: graph.is_consumed(&PortRef::new(&step.id, "reject")),
             run_id: &opts.run_id,
+            out_consumed: graph.is_consumed(&PortRef::new(&step.id, "out")),
+            shared: shared.as_ref(),
         };
         match steps::build(&sc, inputs).await {
             Ok(built) => {
                 for (port, df) in built.outputs {
-                    ports.insert(PortRef::new(&step.id, port), df);
+                    let r = PortRef::new(&step.id, port);
+                    let readers = graph.consumers.get(&r).map_or(0, Vec::len);
+                    let df = match &shared {
+                        Some(f) if readers > 1 => match f.wrap(&ctx, &r.to_string(), df) {
+                            Ok(df) => df,
+                            Err(e) => {
+                                diags.push(Diagnostic::at(&step.id, e.to_string()));
+                                continue;
+                            }
+                        },
+                        _ => df,
+                    };
+                    ports.insert(r, df);
                 }
                 sinks.extend(built.sink);
                 sources.extend(built.source_path.map(|p| (step.id.clone(), p)));
@@ -158,7 +187,7 @@ pub async fn compile(spec: PipelineSpec, ctx: SessionContext, opts: &CompileOpti
         .map(|p| Diagnostic::at(&p.step, format!("output port `{}` is not used", p.port)))
         .collect();
 
-    Ok(Compiled { spec, params, ctx, run_id: opts.run_id.clone(), ports, warnings, sinks })
+    Ok(Compiled { spec, params, ctx, run_id: opts.run_id.clone(), ports, warnings, sinks, run_scratch })
 }
 
 /// Absolute, normalized form of a path that may not exist yet.

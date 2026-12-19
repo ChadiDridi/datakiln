@@ -170,3 +170,39 @@ async fn sink_over_a_source_is_refused() {
     );
     assert!(example_dir().join("data/orders.csv").exists());
 }
+
+#[tokio::test]
+async fn shared_outputs_are_computed_once() {
+    // `random()` differs on every evaluation: two sinks agree only if the step ran once.
+    let text = format!(
+        r#"
+apiVersion: datakiln.io/v1
+kind: Pipeline
+metadata: {{ name: shared }}
+steps:
+  - {{ id: src, type: source.csv, config: {{ path: {src} }} }}
+  - id: noisy
+    type: transform.derive
+    input: src
+    config: {{ columns: {{ r: random() }} }}
+  - {{ id: a, type: sink.parquet, input: noisy, config: {{ path: out/a }} }}
+  - {{ id: b, type: sink.parquet, input: noisy, config: {{ path: out/b }} }}
+"#,
+        src = example_dir().join("data/orders.csv").display()
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let scratch = tmp.path().join("scratch");
+    let opts = CompileOptions { base_dir: tmp.path().into(), scratch_dir: Some(scratch.clone()), ..Default::default() };
+    let c = compile(PipelineSpec::from_yaml(&text).unwrap(), new_session(&EngineOptions::default()).unwrap(), &opts)
+        .await
+        .unwrap();
+    c.run().await.unwrap();
+    let diff = query(
+        "SELECT count(*) AS n FROM a JOIN b USING (order_id, customer_id, amount) WHERE a.r <> b.r",
+        &[("a", tmp.path().join("out/a")), ("b", tmp.path().join("out/b"))],
+    )
+    .await;
+    assert!(diff.contains("| 0 "), "\n{diff}");
+    let left: Vec<_> = std::fs::read_dir(&scratch).map(|d| d.flatten().collect()).unwrap_or_default();
+    assert!(left.is_empty(), "run scratch not cleaned: {left:?}");
+}

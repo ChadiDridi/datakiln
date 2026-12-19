@@ -33,12 +33,22 @@ Wall time covers the whole `datakiln run` process: start, compile, read, transfo
 three outputs, commit. Output: 9,990,013 cleaned rows (113 MB Parquet), 384 monthly rows,
 9,987 rejected rows.
 
-**Known gap.** The cleaned stream feeds two sinks and the cast step feeds two ports, so the
-CSV is currently read and cast three times (DataFusion plans are trees; Datakiln does not
-yet run a shared subplan once and feed several consumers). A variant with only the
-cleaned-rows sink (and the cast set to `on_error: drop`, since its reject port is then
-unconnected) takes 2.0 to 3.3 s for 10 million rows on the same machine. The planned
-"tee" operator ([plan](../docs/PLAN.md), phase 1) removes this cost.
+**Known gap at that commit:** the CSV was read and cast three times, once per consumer.
+Fixed in the next measurement.
+
+### 2026-12-19, shared steps, DataFusion 55, same laptop
+
+Outputs read by several consumers (here: the cast step's base feeding `out` and `reject`,
+and the cleaned stream feeding two sinks) are now computed once per run and spilled to
+Arrow IPC files (LZ4) in the run's scratch directory, which consumers then read. Load
+average 10 to 12 during the runs.
+
+| Rows | Wall time, 4 runs | Rows per second (best run) |
+|---|---|---|
+| 10,000,000 | 3.21 s, 3.12 s, 2.97 s, 4.70 s | 3.4 million |
+
+About twice as fast as the first measurement, and every consumer now sees exactly the same
+rows, which matters for database sources and non-deterministic expressions.
 
 ### SQL over the output
 

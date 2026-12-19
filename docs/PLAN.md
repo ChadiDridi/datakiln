@@ -53,10 +53,10 @@ The core that everything else uses. Built in this repository so far:
 - [x] CLI: `validate`, `run`, `preview`, `sql`, `steps`, `gen-orders`
 - [ ] Benchmark harness and first published results (scenario S1 in
       [10-implementation](architecture/10-implementation.md))
-- [ ] Shared subplans run once (a "tee") instead of once per consumer; today, a step whose
-      output feeds two branches is computed for each branch. That is wasteful, and only
-      correct when the steps are deterministic: a dedupe without `order_by`, or `now()` or
-      `random()` in an expression, can give different rows to different branches
+- [x] Shared outputs computed once per run: an output read by several consumers is
+      spilled once to Arrow IPC files in the run's scratch directory (tested with
+      `random()` feeding two sinks). A streaming tee without the disk round trip is a later
+      optimization
 - [ ] JSON Schema for the spec, for editor validation
 
 Deviation from the architecture, on purpose: phase 1 keeps the compiler and the engine in
