@@ -23,10 +23,17 @@ covers the core of what teams buy Snowflake or Databricks for, on their own serv
   cast, a validation rule or a lookup go to a `reject` port with an error code, message and
   step, instead of failing the job.
 - **Migration helpers**: date formats accept Java patterns (`dd/MM/yyyy`) as well as strftime.
-- **Safe outputs**: every sink writes to a staging location; outputs appear only when the
-  whole run succeeded, so a failed run never leaves half-written files.
-- **Bounded memory**: a memory budget with spilling to a scratch directory for sorts,
-  aggregations and sort-merge joins.
+- **Staged outputs**: every sink writes to a staging location, and outputs are moved into
+  place only after every sink of the run has finished writing. A run that fails while
+  reading, transforming or writing leaves existing outputs untouched. The final move is one
+  rename per sink, not a transaction across sinks: a failure during those renames can leave
+  some sinks updated and others not. A sink whose target overlaps a source or another sink
+  is refused at compile time.
+- **Memory budget**: `--memory-limit` with spilling to `--scratch-dir` for sorts,
+  aggregations and sort-merge joins. Measured: sorting and deduplicating 10 million rows
+  ran in a 1 GB budget (peak process memory 1.2 GB, since readers and writers are not
+  counted in the budget). With 256 MB the same job fails with "Resources exhausted" instead
+  of spilling further. Hash joins and lookups are not yet guaranteed to spill.
 
 ### Steps
 

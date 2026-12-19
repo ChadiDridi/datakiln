@@ -153,3 +153,20 @@ async fn compile_errors_are_located() {
     // The filter fails; the lookup downstream is skipped, not reported twice.
     assert_eq!(steps, ["not_refunded"], "{diags:?}");
 }
+
+#[tokio::test]
+async fn sink_over_a_source_is_refused() {
+    // `overwrite` replaces the whole target: writing into the data folder would delete the inputs.
+    let text = std::fs::read_to_string(example_dir().join("pipeline.yaml"))
+        .unwrap()
+        .replace(r#"path: "${out_dir}/orders" }"#, r#"path: data }"#);
+    let s = PipelineSpec::from_yaml(&text).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let err = compile(s, new_session(&EngineOptions::default()).unwrap(), &opts(tmp.path())).await;
+    let Err(EngineError::Compile(diags)) = err else { panic!("expected compile errors") };
+    assert!(
+        diags.iter().any(|d| d.step.as_deref() == Some("orders_table") && d.message.contains("raw_orders")),
+        "{diags:?}"
+    );
+    assert!(example_dir().join("data/orders.csv").exists());
+}

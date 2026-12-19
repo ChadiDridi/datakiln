@@ -35,8 +35,9 @@ three outputs, commit. Output: 9,990,013 cleaned rows (113 MB Parquet), 384 mont
 
 **Known gap.** The cleaned stream feeds two sinks and the cast step feeds two ports, so the
 CSV is currently read and cast three times (DataFusion plans are trees; Datakiln does not
-yet run a shared subplan once and feed several consumers). The same pipeline with only the
-cleaned-rows sink takes 2.0 to 3.3 s for 10 million rows on the same machine. The planned
+yet run a shared subplan once and feed several consumers). A variant with only the
+cleaned-rows sink (and the cast set to `on_error: drop`, since its reject port is then
+unconnected) takes 2.0 to 3.3 s for 10 million rows on the same machine. The planned
 "tee" operator ([plan](../docs/PLAN.md), phase 1) removes this cost.
 
 ### SQL over the output
@@ -44,9 +45,20 @@ cleaned-rows sink takes 2.0 to 3.3 s for 10 million rows on the same machine. Th
 `datakiln sql` over the 10-million-row Parquet output, grouping by country and year with
 count and sum: 0.10 to 0.12 s (3 runs), including registering the table.
 
+### Memory budget
+
+Sorting 10 million rows and deduplicating them by key, two sinks in one run, input CSV
+read with types inferred, spill files on an NTFS partition mounted through FUSE (slow):
+
+| `--memory-limit` | Result | Wall time | Peak process memory |
+|---|---|---|---|
+| 1G | succeeded (10,000,000 sorted rows, 9,900,944 deduplicated rows) | 46.8 s | 1.18 GB |
+| 256M | failed: "Resources exhausted" in the external sort | — | 0.68 GB |
+| 256M, `--partitions 4` | failed: "Resources exhausted" in the sort merge | — | 0.78 GB |
+
 ### Not measured yet
 
-- Larger than memory inputs with a memory limit (spilling).
+- Spilling hash joins and lookups.
 - Comparisons with other tools on the same hardware.
 - The 100-million-row target in [01-scope-and-goals](../docs/architecture/01-scope-and-goals.md)
   (needs a quiet machine with more free disk than this one had).

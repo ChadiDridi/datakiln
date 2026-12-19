@@ -45,7 +45,7 @@ consequences. Status: **Accepted** unless noted.
 - **Context:** Managed tables need ACID commits, merge, delete and compaction from Rust.
   As of iceberg-rust 0.10, it supports reads and appends, with row-level commits and
   compaction still groundwork; releases 0.11 and 0.12 exist and must be checked
-  **(to verify)**. delta-rs (0.32) lists merge, update, delete, optimize and Z-order as done.
+  **(to verify)**. delta-rs (0.32 when checked; 1.1.2 is current on crates.io, to verify) lists merge, update, delete, optimize and Z-order as done.
 - **Decision:** Delta Lake (delta-rs) for managed tables in v0.1 and v0.2, behind a
   `TableFormat` trait. Read Iceberg tables in v0.2; write Iceberg when iceberg-rust
   supports row deltas and rewrites.

@@ -4,7 +4,7 @@ use crate::steps::{self, StepCtx};
 use datafusion::prelude::{DataFrame, SessionContext};
 use indexmap::{IndexMap, IndexSet};
 use kiln_spec::{Diagnostic, Params, PipelineSpec, PortRef, resolve_params, validate_graph};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub struct CompileOptions {
@@ -90,6 +90,7 @@ pub async fn compile(spec: PipelineSpec, ctx: SessionContext, opts: &CompileOpti
     let mut sinks = Vec::new();
     let mut diags = Vec::new();
     let mut failed: IndexSet<String> = IndexSet::new();
+    let mut sources: Vec<(String, PathBuf)> = Vec::new();
 
     for &i in &graph.topo_order {
         let step = &spec.steps[i];
@@ -133,6 +134,7 @@ pub async fn compile(spec: PipelineSpec, ctx: SessionContext, opts: &CompileOpti
                     ports.insert(PortRef::new(&step.id, port), df);
                 }
                 sinks.extend(built.sink);
+                sources.extend(built.source_path.map(|p| (step.id.clone(), p)));
             }
             Err(e) => {
                 diags.push(Diagnostic::at(&step.id, e));
@@ -140,6 +142,10 @@ pub async fn compile(spec: PipelineSpec, ctx: SessionContext, opts: &CompileOpti
             }
         }
     }
+    if !diags.is_empty() {
+        return Err(EngineError::Compile(diags));
+    }
+    diags.extend(overlapping_paths(&sources, &sinks));
     if !diags.is_empty() {
         return Err(EngineError::Compile(diags));
     }
@@ -153,4 +159,45 @@ pub async fn compile(spec: PipelineSpec, ctx: SessionContext, opts: &CompileOpti
         .collect();
 
     Ok(Compiled { spec, params, ctx, run_id: opts.run_id.clone(), ports, warnings, sinks })
+}
+
+/// Absolute, normalized form of a path that may not exist yet.
+fn normalize(p: &Path) -> PathBuf {
+    if let Ok(c) = p.canonicalize() {
+        return c;
+    }
+    match (p.parent(), p.file_name()) {
+        (Some(parent), Some(name)) => normalize(parent).join(name),
+        _ => p.to_path_buf(),
+    }
+}
+
+fn overlaps(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+/// A sink in overwrite mode replaces its whole target, so a target that contains, or lies
+/// inside, a source or another sink's target would destroy data. Refuse such pipelines.
+fn overlapping_paths(sources: &[(String, PathBuf)], sinks: &[SinkPlan]) -> Vec<Diagnostic> {
+    let mut diags = Vec::new();
+    let targets: Vec<PathBuf> = sinks.iter().map(|s| normalize(&s.target)).collect();
+    for (i, sink) in sinks.iter().enumerate() {
+        for (step, src) in sources {
+            if overlaps(&targets[i], &normalize(src)) {
+                diags.push(Diagnostic::at(
+                    &sink.step,
+                    format!("target {} overlaps the path read by source `{step}`", sink.target.display()),
+                ));
+            }
+        }
+        for (j, other) in sinks.iter().enumerate().skip(i + 1) {
+            if overlaps(&targets[i], &targets[j]) {
+                diags.push(Diagnostic::at(
+                    &sink.step,
+                    format!("target {} overlaps the target of sink `{}`", sink.target.display(), other.step),
+                ));
+            }
+        }
+    }
+    diags
 }

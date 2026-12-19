@@ -47,6 +47,8 @@ pub(crate) struct StepCtx<'a> {
 pub(crate) struct Built {
     pub outputs: Vec<(String, DataFrame)>,
     pub sink: Option<SinkPlan>,
+    /// For sources, the path read; sinks must not overwrite it.
+    pub source_path: Option<PathBuf>,
 }
 
 type R<T> = Result<T, String>;
@@ -62,7 +64,7 @@ fn config<T: DeserializeOwned>(step: &StepSpec) -> R<T> {
 }
 
 fn out(df: DataFrame) -> Built {
-    Built { outputs: vec![("out".into(), df)], sink: None }
+    Built { outputs: vec![("out".into(), df)], sink: None, source_path: None }
 }
 
 fn columns(df: &DataFrame) -> Vec<String> {
@@ -105,12 +107,15 @@ pub(crate) async fn build(sc: &StepCtx<'_>, mut inputs: IndexMap<String, DataFra
     let t = sc.step.step_type.as_str();
     if t.starts_with("source.") {
         expect_inputs(&inputs, &[])?;
-        return Ok(out(source(sc, t).await?));
+        let path = resolve_path(sc, &config::<FileSource>(sc.step)?.path)?;
+        let mut built = out(source(sc, t).await?);
+        built.source_path = Some(path);
+        return Ok(built);
     }
     if let Some(format) = t.strip_prefix("sink.") {
         expect_inputs(&inputs, &["in"])?;
         let df = inputs.shift_remove("in").expect("checked");
-        return Ok(Built { outputs: vec![], sink: Some(sink(sc, format, df)?) });
+        return Ok(Built { outputs: vec![], sink: Some(sink(sc, format, df)?), source_path: None });
     }
     match t {
         "transform.union" => return union(sc, inputs),
@@ -638,7 +643,7 @@ fn route(
             vec![("out".to_string(), base.filter(check).and_then(|d| d.select(out_cols)).map_err(df_err)?)]
         }
     };
-    Ok(Built { outputs, sink: None })
+    Ok(Built { outputs, sink: None, source_path: None })
 }
 
 fn combine_messages(msgs: Vec<Expr>) -> Expr {

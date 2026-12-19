@@ -27,7 +27,7 @@ from a published benchmark, not from a promise.
 | Goal | How Datakiln gets there | When |
 |---|---|---|
 | Analytical queries over billions of rows | Columnar Parquet storage, partition and row-group pruning, vectorized multi-core execution, spilling to disk when memory is short. One large server goes a long way; distributed execution of one query comes later | Single server now; distributed in phase 5 |
-| Pipelines over billions of rows | Same engine; sources and sinks stream Arrow batches with backpressure, so memory stays bounded | Now, for files; databases in phase 2 |
+| Pipelines over billions of rows | Same engine; sources and sinks stream Arrow batches with backpressure, so memory stays bounded | Files now (measured up to 10 million rows so far); databases in phase 2 |
 | Data freshness in seconds to minutes | Incremental loads (watermarks) first, then CDC from Postgres and MySQL, then Kafka micro-batches | Phases 2 to 4 |
 | Transactional (OLTP) workloads | Out of scope. Datakiln reads from transactional databases; it does not replace them | — |
 
@@ -47,13 +47,16 @@ The core that everything else uses. Built in this repository so far:
       port), aggregate, sort, dedupe, union, SQL; Parquet, CSV and JSON sinks
 - [x] Java date patterns (`dd/MM/yyyy`) accepted for Talend and Informatica migrations
 - [x] Staged writes: outputs become visible only when every sink of the run succeeded
-- [x] Memory budget with spilling, configurable scratch directory
+- [x] Memory budget with spilling, configurable scratch directory (sort and dedupe of
+      10 million rows verified in 1 GB; small budgets fail rather than spill further; hash
+      joins not yet covered)
 - [x] CLI: `validate`, `run`, `preview`, `sql`, `steps`, `gen-orders`
 - [ ] Benchmark harness and first published results (scenario S1 in
       [10-implementation](architecture/10-implementation.md))
 - [ ] Shared subplans run once (a "tee") instead of once per consumer; today, a step whose
-      output feeds two branches is computed for each branch, which is correct for files but
-      wasteful
+      output feeds two branches is computed for each branch. That is wasteful, and only
+      correct when the steps are deterministic: a dedupe without `order_by`, or `now()` or
+      `random()` in an expression, can give different rows to different branches
 - [ ] JSON Schema for the spec, for editor validation
 
 Deviation from the architecture, on purpose: phase 1 keeps the compiler and the engine in
