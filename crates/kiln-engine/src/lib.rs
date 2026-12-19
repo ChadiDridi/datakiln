@@ -9,6 +9,7 @@
 mod compile;
 mod error;
 pub mod functions;
+pub mod lakehouse;
 mod run;
 mod session;
 mod shared;
@@ -18,6 +19,7 @@ mod types;
 
 pub use compile::{ColumnInfo, CompileOptions, Compiled, compile};
 pub use error::EngineError;
+pub use lakehouse::Warehouse;
 pub use run::{RunReport, SinkReport};
 pub use session::{EngineOptions, new_session};
 pub use types::parse_type;

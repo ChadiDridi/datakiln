@@ -67,31 +67,38 @@ when the server sends compiled pipelines to workers.
 
 ### Phase 2: lakehouse and databases
 
-- Delta Lake tables (append, overwrite, merge on keys), time travel, a local catalog
-  (`catalog.schema.table`)
-- Postgres, MySQL and SQL Server sources and sinks, with filter and projection pushdown and
-  parallel extraction
-- Incremental loads with watermarks stored between runs
-- S3 and MinIO storage
+- [x] Delta Lake tables in a warehouse directory (`schema.table`): `sink.lakehouse` with
+      append, overwrite, merge on keys and error_if_exists, optional partitioning and
+      schema evolution; `source.lakehouse` with time travel (`version`, `as_of`)
+- [x] Delta sinks join the run's commit protocol: input staged during the run, one Delta
+      commit per table after every sink succeeded (tested: a failed run leaves the table
+      at the same version)
+- [x] SQL over all lakehouse tables (`datakiln sql --warehouse`), `datakiln table list,
+      history, optimize, vacuum`
+- [ ] Postgres source and sink (binary COPY), MySQL source and sink
+- [ ] Named connections with secrets from environment variables
+- [ ] Incremental loads with watermarks stored between runs
+- [ ] S3 and MinIO storage
 
 ### Phase 3: server and Studio
 
-- `datakiln serve`: REST API, run history, logs, schedules (cron), retries
-- Studio: the web canvas, configuration panels, schema on every port, data preview, SQL
-  editor, runs page
-- Users, roles, encrypted connection secrets, audit log
+- [ ] `datakiln serve`: REST API, metadata store, run history and logs, cron schedules
+- [ ] Users, API tokens, roles, encrypted connection secrets, audit log
+- [ ] Studio: canvas, step configuration, schemas on every port, preview, runs, SQL editor,
+      catalog
 
 ### Phase 4: enterprise on premises
 
-- High availability (Postgres metadata, several workers), OIDC and LDAP
-- CDC for Postgres and MySQL, SCD type 2, Kafka source and sink
-- Postgres wire protocol and Arrow Flight SQL for BI tools
-- Data quality dashboards, column lineage, Talend job importer
+- [ ] Postgres metadata store and several workers sharing a queue with leases
+- [ ] Postgres wire protocol endpoint for BI tools
+- [ ] Change data capture from Postgres, SCD type 2, Kafka source and sink
+- [ ] Data quality results per run, table lineage, Talend job importer (subset)
 
 ### Phase 5: scale out
 
-- Distributed execution of a single query or pipeline
-- Iceberg tables, Kubernetes worker autoscaling
+- [ ] Distributed execution of a single query across workers
+- [ ] Container image and Helm chart
+- [ ] Iceberg tables: blocked; `iceberg-datafusion` 0.11 targets DataFusion 54, Datakiln is on 55
 
 ## How to measure progress
 

@@ -33,6 +33,8 @@ pub(crate) const STEP_TYPES: &[(&str, &str)] = &[
     ("sink.parquet", "Write Parquet files"),
     ("sink.csv", "Write CSV files"),
     ("sink.json", "Write newline-delimited JSON files"),
+    ("source.lakehouse", "Read a lakehouse (Delta) table, optionally at a version or time"),
+    ("sink.lakehouse", "Write a lakehouse (Delta) table: append, overwrite, merge on keys"),
 ];
 
 pub(crate) struct StepCtx<'a> {
@@ -45,6 +47,9 @@ pub(crate) struct StepCtx<'a> {
     pub out_consumed: bool,
     /// Present during runs: shares a subplan read by several plans.
     pub shared: Option<&'a crate::shared::SharedFactory>,
+    pub warehouse: Option<&'a crate::lakehouse::Warehouse>,
+    /// The run's scratch directory (staging for lakehouse sinks).
+    pub scratch: &'a Path,
 }
 
 pub(crate) struct Built {
@@ -108,6 +113,15 @@ fn expect_inputs(inputs: &IndexMap<String, DataFrame>, ports: &[&str]) -> R<()> 
 
 pub(crate) async fn build(sc: &StepCtx<'_>, mut inputs: IndexMap<String, DataFrame>) -> R<Built> {
     let t = sc.step.step_type.as_str();
+    if t == "source.lakehouse" {
+        expect_inputs(&inputs, &[])?;
+        return Ok(out(lakehouse_source(sc).await?));
+    }
+    if t == "sink.lakehouse" {
+        expect_inputs(&inputs, &["in"])?;
+        let df = inputs.shift_remove("in").expect("checked");
+        return Ok(Built { outputs: vec![], sink: Some(lakehouse_sink(sc, df)?), source_path: None });
+    }
     if t.starts_with("source.") {
         expect_inputs(&inputs, &[])?;
         let path = resolve_path(sc, &config::<FileSource>(sc.step)?.path)?;
@@ -297,6 +311,7 @@ fn sink(sc: &StepCtx, format: &str, df: DataFrame) -> R<SinkPlan> {
         csv_header: cfg.has_header,
         csv_delimiter: delimiter as u8,
         run_id: sc.run_id.to_string(),
+        delta: None,
     })
 }
 
@@ -689,7 +704,12 @@ fn new_col(c: &str) -> String {
 }
 
 fn cast_step(sc: &StepCtx, df: DataFrame) -> R<Built> {
-    let cfg: CastConfig = config(sc.step)?;
+    let cfg: CastConfig = config(sc.step).map_err(|e| {
+        format!(
+            "{e}. Each column takes a type (`int64`, `\"decimal(12,2)\"`) or `{{ to: date, format: dd/MM/yyyy }}`; \
+             quote types containing a comma inside `{{ }}`"
+        )
+    })?;
     let policy = on_error(sc, cfg.on_error)?;
     if cfg.columns.is_empty() {
         return Err("`columns` is empty".into());
@@ -865,4 +885,101 @@ fn lookup(sc: &StepCtx, input: DataFrame, lk: DataFrame) -> R<Built> {
         NoMatch::KeepNull => unreachable!(),
     };
     route(sc, policy, base, out_cols, in_cols.iter().map(ident).collect(), "LOOKUP")
+}
+
+// ---------------------------------------------------------------- lakehouse
+
+fn warehouse<'a>(sc: &StepCtx<'a>) -> R<&'a crate::lakehouse::Warehouse> {
+    sc.warehouse.ok_or_else(|| "no warehouse configured: pass --warehouse <dir>".to_string())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LakehouseSource {
+    table: String,
+    /// Read this table version (time travel).
+    #[serde(default)]
+    version: Option<i64>,
+    /// Read the table as of this time, RFC 3339 (time travel).
+    #[serde(default)]
+    as_of: Option<String>,
+}
+
+async fn lakehouse_source(sc: &StepCtx<'_>) -> R<DataFrame> {
+    let cfg: LakehouseSource = config(sc.step)?;
+    if cfg.version.is_some() && cfg.as_of.is_some() {
+        return Err("use either `version` or `as_of`".into());
+    }
+    let table = sc.params.substitute_text(&cfg.table)?;
+    let as_of = cfg.as_of.as_deref().map(|s| sc.params.substitute_text(s)).transpose()?;
+    let wh = warehouse(sc)?;
+    let t = wh.open(&table, cfg.version, as_of.as_deref()).await.map_err(|e| e.to_string())?;
+    let provider = crate::lakehouse::provider(sc.ctx, &t).await.map_err(|e| e.to_string())?;
+    sc.ctx.read_table(provider).map_err(df_err)
+}
+
+#[derive(Deserialize, Default, PartialEq, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+enum OnSchemaChange {
+    #[default]
+    Fail,
+    AddColumns,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LakehouseSink {
+    table: String,
+    #[serde(default)]
+    mode: crate::lakehouse::DeltaMode,
+    /// Merge keys (mode: merge).
+    #[serde(default)]
+    keys: Vec<String>,
+    #[serde(default)]
+    partition_by: Vec<String>,
+    #[serde(default)]
+    on_schema_change: OnSchemaChange,
+}
+
+fn lakehouse_sink(sc: &StepCtx, df: DataFrame) -> R<SinkPlan> {
+    use crate::lakehouse::{DeltaMode, DeltaSink};
+    let cfg: LakehouseSink = config(sc.step)?;
+    let table = sc.params.substitute_text(&cfg.table)?;
+    let wh = warehouse(sc)?;
+    let url = wh.table_url(&table)?;
+    match (cfg.mode, cfg.keys.is_empty()) {
+        (DeltaMode::Merge, true) => return Err("mode: merge needs `keys`".into()),
+        (m, false) if m != DeltaMode::Merge => return Err("`keys` only applies to mode: merge".into()),
+        _ => {}
+    }
+    for c in cfg.keys.iter().chain(&cfg.partition_by) {
+        require_column(&df, c)?;
+    }
+    let target = wh.table_path(&table)?;
+    if cfg.mode == DeltaMode::ErrorIfExists && target.join("_delta_log").exists() {
+        return Err(format!("table `{table}` exists and mode is error_if_exists"));
+    }
+    let delta = DeltaSink {
+        table: table.clone(),
+        url,
+        mode: cfg.mode,
+        keys: cfg.keys,
+        partition_by: cfg.partition_by,
+        add_columns: cfg.on_schema_change == OnSchemaChange::AddColumns,
+        ctx: sc.ctx.clone(),
+        schema: std::sync::Arc::new(df.schema().as_arrow().clone()),
+    };
+    Ok(SinkPlan {
+        step: sc.step.id.clone(),
+        df,
+        format: FileFormat::Parquet,
+        target,
+        mode: WriteMode::Append,
+        partition_by: vec![],
+        single_file: false,
+        csv_header: false,
+        csv_delimiter: b',',
+        run_id: sc.run_id.to_string(),
+        delta: Some((delta, sc.scratch.join(format!("sink-{}", sc.step.id)))),
+    })
 }

@@ -67,39 +67,51 @@ impl std::fmt::Debug for SharedTable {
 
 impl SharedTable {
     async fn materialize(&self) -> Result<Arc<ListingTable>> {
-        std::fs::create_dir_all(&self.dir)?;
-        let streams = self.df.clone().execute_stream_partitioned().await?;
-        let mut tasks = Vec::with_capacity(streams.len());
-        for (i, mut stream) in streams.into_iter().enumerate() {
-            let path = self.dir.join(format!("part-{i:04}.arrow"));
-            let schema = self.schema.clone();
-            tasks.push(tokio::spawn(async move {
-                let file = std::fs::File::create(&path)?;
-                let opts = IpcWriteOptions::default().try_with_compression(Some(CompressionType::LZ4_FRAME))?;
-                let mut writer =
-                    FileWriter::try_new_with_options(BufWriter::with_capacity(1 << 20, file), &schema, opts)?;
-                while let Some(batch) = stream.next().await {
-                    let batch = batch?;
-                    // Physical batches may differ from the logical schema in field
-                    // metadata or nullability only; rebuild them on the declared schema.
-                    let batch = datafusion::arrow::record_batch::RecordBatch::try_new(
-                        schema.clone(),
-                        batch.columns().to_vec(),
-                    )?;
-                    writer.write(&batch)?;
-                }
-                writer.finish()?;
-                Ok::<_, DataFusionError>(())
-            }));
-        }
-        for t in tasks {
-            t.await.map_err(|e| DataFusionError::External(Box::new(e)))??;
-        }
-        let url = ListingTableUrl::parse(format!("{}/", self.dir.display()))?;
-        let options = ListingOptions::new(Arc::new(ArrowFormat)).with_file_extension(".arrow");
-        let config = ListingTableConfig::new(url).with_listing_options(options).with_schema(self.schema.clone());
-        Ok(Arc::new(ListingTable::try_new(config)?))
+        spill(self.df.clone(), &self.dir, self.schema.clone()).await?;
+        open_spill(&self.dir, self.schema.clone())
     }
+}
+
+/// Executes `df` and writes each output partition to an LZ4 Arrow IPC file in `dir`.
+/// Returns the number of rows written.
+pub(crate) async fn spill(df: DataFrame, dir: &std::path::Path, schema: SchemaRef) -> Result<u64> {
+    std::fs::create_dir_all(dir)?;
+    let streams = df.execute_stream_partitioned().await?;
+    let mut tasks = Vec::with_capacity(streams.len());
+    for (i, mut stream) in streams.into_iter().enumerate() {
+        let path = dir.join(format!("part-{i:04}.arrow"));
+        let schema = schema.clone();
+        tasks.push(tokio::spawn(async move {
+            let file = std::fs::File::create(&path)?;
+            let opts = IpcWriteOptions::default().try_with_compression(Some(CompressionType::LZ4_FRAME))?;
+            let mut writer = FileWriter::try_new_with_options(BufWriter::with_capacity(1 << 20, file), &schema, opts)?;
+            let mut rows = 0u64;
+            while let Some(batch) = stream.next().await {
+                let batch = batch?;
+                rows += batch.num_rows() as u64;
+                // Physical batches may differ from the logical schema in field metadata or
+                // nullability only; rebuild them on the declared schema.
+                let batch =
+                    datafusion::arrow::record_batch::RecordBatch::try_new(schema.clone(), batch.columns().to_vec())?;
+                writer.write(&batch)?;
+            }
+            writer.finish()?;
+            Ok::<_, DataFusionError>(rows)
+        }));
+    }
+    let mut rows = 0;
+    for t in tasks {
+        rows += t.await.map_err(|e| DataFusionError::External(Box::new(e)))??;
+    }
+    Ok(rows)
+}
+
+/// A table over the files written by [`spill`].
+pub(crate) fn open_spill(dir: &std::path::Path, schema: SchemaRef) -> Result<Arc<ListingTable>> {
+    let url = ListingTableUrl::parse(format!("{}/", dir.display()))?;
+    let options = ListingOptions::new(Arc::new(ArrowFormat)).with_file_extension(".arrow");
+    let config = ListingTableConfig::new(url).with_listing_options(options).with_schema(schema);
+    Ok(Arc::new(ListingTable::try_new(config)?))
 }
 
 #[async_trait::async_trait]

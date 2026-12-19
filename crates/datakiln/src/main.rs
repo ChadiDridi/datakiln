@@ -4,7 +4,7 @@ mod datagen;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand};
-use kiln_engine::{CompileOptions, Compiled, EngineOptions, compile, new_session};
+use kiln_engine::{CompileOptions, Compiled, EngineOptions, Warehouse, compile, new_session};
 use kiln_spec::{PipelineSpec, PortRef};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -26,6 +26,8 @@ enum Command {
         spec: PathBuf,
         #[command(flatten)]
         params: ParamArgs,
+        #[command(flatten)]
+        warehouse: WarehouseArg,
         /// Print schemas as JSON.
         #[arg(long)]
         json: bool,
@@ -35,6 +37,8 @@ enum Command {
         spec: PathBuf,
         #[command(flatten)]
         params: ParamArgs,
+        #[command(flatten)]
+        warehouse: WarehouseArg,
         #[command(flatten)]
         engine: EngineArgs,
         /// Print the run report as JSON.
@@ -50,6 +54,8 @@ enum Command {
         #[command(flatten)]
         params: ParamArgs,
         #[command(flatten)]
+        warehouse: WarehouseArg,
+        #[command(flatten)]
         engine: EngineArgs,
     },
     /// Run a SQL query over Parquet, CSV or JSON files.
@@ -59,11 +65,21 @@ enum Command {
         /// Parquet for directories).
         #[arg(short, long = "table", value_name = "NAME=PATH")]
         tables: Vec<String>,
+        /// Also expose every lakehouse table as `schema.table`.
+        #[command(flatten)]
+        warehouse: WarehouseArg,
         #[command(flatten)]
         engine: EngineArgs,
     },
     /// List the step types.
     Steps,
+    /// Manage lakehouse tables.
+    Table {
+        #[command(flatten)]
+        warehouse: WarehouseArg,
+        #[command(subcommand)]
+        action: TableCommand,
+    },
     /// Generate a synthetic orders CSV for tests and benchmarks.
     GenOrders {
         #[arg(long)]
@@ -75,6 +91,42 @@ enum Command {
         bad_ratio: f64,
         #[arg(long, default_value_t = 42)]
         seed: u64,
+    },
+}
+
+#[derive(Args, Clone)]
+struct WarehouseArg {
+    /// Lakehouse directory holding Delta tables as <schema>/<table>.
+    #[arg(long, env = "DATAKILN_WAREHOUSE")]
+    warehouse: Option<PathBuf>,
+}
+
+impl WarehouseArg {
+    fn open(&self) -> Result<Option<Warehouse>> {
+        self.warehouse.as_ref().map(|w| Warehouse::new(&w.to_string_lossy())).transpose().map_err(Into::into)
+    }
+    fn require(&self) -> Result<Warehouse> {
+        self.open()?.ok_or_else(|| anyhow!("pass --warehouse <dir> or set DATAKILN_WAREHOUSE"))
+    }
+}
+
+#[derive(Subcommand)]
+enum TableCommand {
+    /// List tables.
+    List,
+    /// Show a table's commit history, newest first.
+    History {
+        table: String,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Compact small files.
+    Optimize { table: String },
+    /// Delete data files no longer referenced by recent versions.
+    Vacuum {
+        table: String,
+        #[arg(long, default_value_t = 168)]
+        retention_hours: i64,
     },
 }
 
@@ -132,7 +184,13 @@ fn parse_kv(items: &[String], what: &str) -> Result<Vec<(String, String)>> {
         .collect()
 }
 
-async fn load(spec_path: &Path, params: &ParamArgs, engine: &EngineOptions, share: bool) -> Result<Compiled> {
+async fn load(
+    spec_path: &Path,
+    params: &ParamArgs,
+    wh: &WarehouseArg,
+    engine: &EngineOptions,
+    share: bool,
+) -> Result<Compiled> {
     let text = std::fs::read_to_string(spec_path).with_context(|| format!("read {}", spec_path.display()))?;
     let spec = PipelineSpec::from_yaml(&text)?;
     let base_dir =
@@ -142,6 +200,7 @@ async fn load(spec_path: &Path, params: &ParamArgs, engine: &EngineOptions, shar
         params: parse_kv(&params.params, "parameter")?,
         share,
         scratch_dir: engine.scratch_dir.clone(),
+        warehouse: wh.open()?,
         ..Default::default()
     };
     let compiled = compile(spec, new_session(engine)?, &opts).await?;
@@ -161,8 +220,8 @@ async fn main() {
 
 async fn real_main() -> Result<()> {
     match Cli::parse().command {
-        Command::Validate { spec, params, json } => {
-            let c = load(&spec, &params, &EngineOptions::default(), false).await?;
+        Command::Validate { spec, params, warehouse, json } => {
+            let c = load(&spec, &params, &warehouse, &EngineOptions::default(), false).await?;
             let schemas = c.schemas();
             if json {
                 let v: Vec<_> = schemas
@@ -185,9 +244,9 @@ async fn real_main() -> Result<()> {
                 }
             }
         }
-        Command::Run { spec, params, engine, json } => {
+        Command::Run { spec, params, warehouse, engine, json } => {
             let start = Instant::now();
-            let c = load(&spec, &params, &engine.options()?, true).await?;
+            let c = load(&spec, &params, &warehouse, &engine.options()?, true).await?;
             let report = c.run().await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -199,8 +258,8 @@ async fn real_main() -> Result<()> {
                 }
             }
         }
-        Command::Preview { spec, port, limit, params, engine } => {
-            let c = load(&spec, &params, &engine.options()?, false).await?;
+        Command::Preview { spec, port, limit, params, warehouse, engine } => {
+            let c = load(&spec, &params, &warehouse, &engine.options()?, false).await?;
             let r = PortRef::parse(&port).map_err(|e| anyhow!(e))?;
             let df = match c.port(&r) {
                 Some(df) => df.clone(),
@@ -209,8 +268,11 @@ async fn real_main() -> Result<()> {
             };
             df.show_limit(limit).await?;
         }
-        Command::Sql { query, tables, engine } => {
+        Command::Sql { query, tables, warehouse, engine } => {
             let ctx = new_session(&engine.options()?)?;
+            if let Some(wh) = warehouse.open()? {
+                wh.register_all(&ctx).await?;
+            }
             for (name, path) in parse_kv(&tables, "table")? {
                 register(&ctx, &name, &path).await?;
             }
@@ -218,6 +280,26 @@ async fn real_main() -> Result<()> {
             let df = ctx.sql(&query).await?;
             df.show().await?;
             eprintln!("{:.3}s", start.elapsed().as_secs_f64());
+        }
+        Command::Table { warehouse, action } => {
+            let wh = warehouse.require()?;
+            match action {
+                TableCommand::List => {
+                    for t in wh.list_tables()? {
+                        println!("{t}");
+                    }
+                }
+                TableCommand::History { table, limit } => {
+                    for c in wh.history(&table, limit).await? {
+                        println!("{c}");
+                    }
+                }
+                TableCommand::Optimize { table } => println!("{}", wh.optimize(&table).await?),
+                TableCommand::Vacuum { table, retention_hours } => {
+                    let files = wh.vacuum(&table, retention_hours).await?;
+                    println!("deleted {} file(s)", files.len());
+                }
+            }
         }
         Command::Steps => {
             for (t, d) in kiln_engine::step_types() {

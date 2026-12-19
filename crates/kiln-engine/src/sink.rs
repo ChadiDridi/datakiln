@@ -44,6 +44,8 @@ pub(crate) struct SinkPlan {
     pub csv_header: bool,
     pub csv_delimiter: u8,
     pub run_id: String,
+    /// Set for lakehouse sinks: the Delta writer and where its input is staged.
+    pub delta: Option<(crate::lakehouse::DeltaSink, PathBuf)>,
 }
 
 fn sibling(target: &Path, tag: &str, run_id: &str) -> PathBuf {
@@ -58,6 +60,9 @@ impl SinkPlan {
 
     /// Writes all rows to the staging path. Returns the row count.
     pub async fn write_staged(&self) -> Result<u64, EngineError> {
+        if let Some((delta, staging)) = &self.delta {
+            return delta.prepare(self.df.clone(), staging).await;
+        }
         let staging = self.staging();
         if let Some(parent) = staging.parent() {
             std::fs::create_dir_all(parent).map_err(|e| EngineError::io(format!("create {}", parent.display()), e))?;
@@ -85,7 +90,12 @@ impl SinkPlan {
     }
 
     /// Moves the staged output into place.
-    pub fn commit(&self) -> Result<(), EngineError> {
+    pub async fn commit(&self) -> Result<(), EngineError> {
+        if let Some((delta, staging)) = &self.delta {
+            let r = delta.commit(staging).await;
+            let _ = remove_path(staging);
+            return r.map_err(|e| EngineError::Other(format!("sink `{}`: {e}", self.step)));
+        }
         let staging = self.staging();
         let target = &self.target;
         let io = |what: &str, e| EngineError::io(format!("commit sink `{}`: {what}", self.step), e);
@@ -123,6 +133,10 @@ impl SinkPlan {
     }
 
     pub fn abort(&self) {
+        if let Some((_, staging)) = &self.delta {
+            let _ = remove_path(staging);
+            return;
+        }
         let _ = remove_path(&self.staging());
     }
 }

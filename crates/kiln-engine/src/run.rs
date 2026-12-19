@@ -65,7 +65,7 @@ impl Compiled {
             return Err(e);
         }
         for (i, sink) in self.sinks.iter().enumerate() {
-            if let Err(e) = sink.commit() {
+            if let Err(e) = sink.commit().await {
                 // Sinks before `i` are already visible; the rest are discarded.
                 self.sinks[i + 1..].iter().for_each(|s| s.abort());
                 return Err(e);

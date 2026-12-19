@@ -18,6 +18,8 @@ thiserror.workspace = true
 chrono.workspace = true
 futures.workspace = true
 async-trait.workspace = true
+deltalake.workspace = true
+url.workspace = true
 indexmap.workspace = true
 
 [dev-dependencies]

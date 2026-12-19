@@ -20,11 +20,20 @@ pub struct CompileOptions {
     pub share: bool,
     /// Parent of the run's scratch directory. Defaults to the OS temporary directory.
     pub scratch_dir: Option<PathBuf>,
+    /// Lakehouse location for `source.lakehouse` and `sink.lakehouse`.
+    pub warehouse: Option<crate::lakehouse::Warehouse>,
 }
 
 impl Default for CompileOptions {
     fn default() -> Self {
-        Self { base_dir: PathBuf::from("."), params: Vec::new(), run_id: new_run_id(), share: true, scratch_dir: None }
+        Self {
+            base_dir: PathBuf::from("."),
+            params: Vec::new(),
+            run_id: new_run_id(),
+            share: true,
+            scratch_dir: None,
+            warehouse: None,
+        }
     }
 }
 
@@ -102,10 +111,8 @@ pub async fn compile(spec: PipelineSpec, ctx: SessionContext, opts: &CompileOpti
     let mut diags = Vec::new();
     let mut failed: IndexSet<String> = IndexSet::new();
     let mut sources: Vec<(String, PathBuf)> = Vec::new();
-    let run_scratch = opts
-        .share
-        .then(|| opts.scratch_dir.clone().unwrap_or_else(std::env::temp_dir).join(format!("datakiln-{}", opts.run_id)));
-    let shared = run_scratch.clone().map(SharedFactory::new);
+    let scratch = opts.scratch_dir.clone().unwrap_or_else(std::env::temp_dir).join(format!("datakiln-{}", opts.run_id));
+    let shared = opts.share.then(|| SharedFactory::new(scratch.clone()));
 
     for &i in &graph.topo_order {
         let step = &spec.steps[i];
@@ -144,6 +151,8 @@ pub async fn compile(spec: PipelineSpec, ctx: SessionContext, opts: &CompileOpti
             run_id: &opts.run_id,
             out_consumed: graph.is_consumed(&PortRef::new(&step.id, "out")),
             shared: shared.as_ref(),
+            warehouse: opts.warehouse.as_ref(),
+            scratch: &scratch,
         };
         match steps::build(&sc, inputs).await {
             Ok(built) => {
@@ -187,7 +196,7 @@ pub async fn compile(spec: PipelineSpec, ctx: SessionContext, opts: &CompileOpti
         .map(|p| Diagnostic::at(&p.step, format!("output port `{}` is not used", p.port)))
         .collect();
 
-    Ok(Compiled { spec, params, ctx, run_id: opts.run_id.clone(), ports, warnings, sinks, run_scratch })
+    Ok(Compiled { spec, params, ctx, run_id: opts.run_id.clone(), ports, warnings, sinks, run_scratch: Some(scratch) })
 }
 
 /// Absolute, normalized form of a path that may not exist yet.
