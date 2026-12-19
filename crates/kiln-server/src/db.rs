@@ -129,22 +129,41 @@ pub fn ts(t: chrono::DateTime<chrono::Utc>) -> String {
     t.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
 }
 
+fn init(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
+    conn.execute_batch(SCHEMA)?;
+    // Columns added after the first release.
+    let has_cancel: bool =
+        conn.query_row("SELECT count(*) FROM pragma_table_info('runs') WHERE name = 'cancel_requested'", [], |r| {
+            r.get::<_, i64>(0)
+        })? > 0;
+    if !has_cancel
+        && let Err(e) = conn.execute_batch("ALTER TABLE runs ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0")
+        // Another process starting at the same time may have added it.
+        && !e.to_string().contains("duplicate column")
+    {
+        return Err(e);
+    }
+    Ok(())
+}
+
 impl Db {
     pub fn open(path: &Path) -> Result<Self, ApiError> {
         let conn = Connection::open(path).map_err(ApiError::db)?;
-        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
-            .map_err(ApiError::db)?;
-        conn.execute_batch(SCHEMA).map_err(ApiError::db)?;
-        // Columns added after the first release.
-        let has_cancel: bool = conn
-            .query_row("SELECT count(*) FROM pragma_table_info('runs') WHERE name = 'cancel_requested'", [], |r| {
-                r.get::<_, i64>(0)
-            })
-            .map_err(ApiError::db)?
-            > 0;
-        if !has_cancel {
-            conn.execute_batch("ALTER TABLE runs ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0")
-                .map_err(ApiError::db)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(ApiError::db)?;
+        // Processes starting together on a new file contend for the locks that switching to
+        // WAL and creating the schema take; SQLite reports some of these at once instead of
+        // waiting, so retry for a while.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match init(&conn) {
+                Err(rusqlite::Error::SqliteFailure(f, _))
+                    if f.code == rusqlite::ErrorCode::DatabaseBusy && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                other => break other.map_err(ApiError::db)?,
+            }
         }
         Ok(Self(Mutex::new(conn)))
     }

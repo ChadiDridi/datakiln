@@ -423,3 +423,32 @@ async fn cancelling_a_running_run_commits_nothing() {
     let (s, _) = t.admin("POST", &format!("/api/runs/{id}/cancel"), None).await;
     assert_eq!(s, StatusCode::CONFLICT);
 }
+
+#[test]
+fn processes_starting_together_share_one_admin_and_key() {
+    unsafe { std::env::set_var("DATAKILN_ADMIN_PASSWORD", ADMIN_PASSWORD) };
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let start = std::sync::Arc::new(std::sync::Barrier::new(4));
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let (dir, start) = (dir.clone(), start.clone());
+            std::thread::spawn(move || {
+                start.wait();
+                AppState::open(config(&dir)).map(|_| ()).map_err(|e| e.message)
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap().unwrap();
+    }
+    let db = rusqlite::Connection::open(dir.join("datakiln.db")).unwrap();
+    let admins: i64 = db.query_row("SELECT count(*) FROM users", [], |r| r.get(0)).unwrap();
+    assert_eq!(admins, 1);
+    let leftovers: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .filter(|n| n.starts_with("master.key."))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}

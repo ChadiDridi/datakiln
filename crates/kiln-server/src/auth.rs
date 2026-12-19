@@ -138,12 +138,17 @@ pub fn bootstrap_admin(state: &AppState) -> ApiResult<()> {
         _ => (random_string(15), true),
     };
     let hash = hash_password(&password)?;
-    state.db.with(|c| {
+    // Server and workers may start together on a new data directory: one of them creates it.
+    let created = state.db.with(|c| {
         c.execute(
-            "INSERT INTO users (name, password_hash, role, created_at) VALUES ('admin', ?1, 'admin', ?2)",
+            "INSERT INTO users (name, password_hash, role, created_at) \
+             SELECT 'admin', ?1, 'admin', ?2 WHERE NOT EXISTS (SELECT 1 FROM users)",
             (hash, now()),
         )
     })?;
+    if created == 0 {
+        return Ok(());
+    }
     state.db.audit("system", "user.create", "admin", "first start")?;
     if generated {
         eprintln!("created user `admin` with password: {password}");

@@ -1,0 +1,53 @@
+image:
+  repository: ghcr.io/chadidridi/datakiln
+  tag: ""            # defaults to the chart's appVersion
+  pullPolicy: IfNotPresent
+
+# The first admin's password. Use an existing secret with key `admin-password`, or let the
+# chart create one from `adminPassword` (required then).
+existingSecret: ""
+adminPassword: ""
+
+server:
+  # Runs executed by the server container. 0 leaves runs to the worker containers.
+  maxRuns: 2
+  # Extra lakehouse location, e.g. s3://bucket/prefix (credentials through `env`).
+  warehouse: ""
+  pgEndpoint: false   # read-only SQL over the PostgreSQL protocol on port 5433
+  resources: {}
+  env: []
+
+# Run executors in the same pod as the server: they share the data volume (SQLite, master
+# key, watermarks) as `datakiln worker` requires.
+workers:
+  count: 0
+  maxRuns: 2
+  resources: {}
+
+persistence:
+  size: 20Gi
+  storageClass: ""
+  accessMode: ReadWriteOnce
+
+service:
+  type: ClusterIP
+  port: 7070
+
+# Query workers for distributed SQL (`datakiln sql --workers`). They read data themselves:
+# use object storage or a shared filesystem for the tables they query.
+queryWorkers:
+  replicas: 0
+  # Token the workers require. Existing secret with key `cluster-token`, or created from
+  # `clusterToken` (required when replicas > 0).
+  existingSecret: ""
+  clusterToken: ""
+  resources: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  fsGroup: 10001
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities: { drop: [ALL] }

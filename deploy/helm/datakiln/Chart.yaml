@@ -1,0 +1,8 @@
+apiVersion: v2
+name: datakiln
+description: Datakiln server (API, Studio, run executors) and optional query workers
+type: application
+version: 0.1.0
+appVersion: "0.0.1"
+home: https://github.com/ChadiDridi/datakiln
+sources: [https://github.com/ChadiDridi/datakiln]

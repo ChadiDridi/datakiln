@@ -21,14 +21,11 @@ impl Vault {
             Ok(k) => b64.decode(k.trim()).map_err(|_| ApiError::internal("DATAKILN_MASTER_KEY is not base64"))?,
             Err(_) => {
                 let path = data_dir.join("master.key");
-                if path.exists() {
-                    b64.decode(std::fs::read_to_string(&path).map_err(ApiError::internal)?.trim())
-                        .map_err(|_| ApiError::internal("master.key is not base64"))?
-                } else {
-                    let key = Aes256Gcm::generate_key(OsRng);
-                    write_private(&path, &b64.encode(key))?;
-                    key.to_vec()
+                if !path.exists() {
+                    create_key(&path, &b64.encode(Aes256Gcm::generate_key(OsRng)))?;
                 }
+                b64.decode(std::fs::read_to_string(&path).map_err(ApiError::internal)?.trim())
+                    .map_err(|_| ApiError::internal("master.key is not base64"))?
             }
         };
         if key.len() != 32 {
@@ -55,14 +52,27 @@ impl Vault {
     }
 }
 
-fn write_private(path: &Path, text: &str) -> ApiResult<()> {
+/// Creates `path` with `text`, owner-only, unless another process created it first: the
+/// key is written to a private temporary file and linked into place, so readers never see
+/// a partial key and concurrent first starts (server and workers) agree on one key.
+fn create_key(path: &Path, text: &str) -> ApiResult<()> {
     use std::io::Write;
+    let tmp = path.with_extension(format!("tmp-{}-{}", std::process::id(), crate::auth::random_string(8)));
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
+    opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    let mut f = opts.open(path).map_err(ApiError::internal)?;
-    f.write_all(text.as_bytes()).map_err(ApiError::internal)
+    let result = (|| {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        match std::fs::hard_link(&tmp, path) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            other => other,
+        }
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    result.map_err(ApiError::internal)
 }
 
 #[cfg(test)]

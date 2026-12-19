@@ -190,6 +190,40 @@ The server listens on `127.0.0.1:7070`: REST API ([docs/api.md](docs/api.md)), t
 SQL), users with roles and API tokens, encrypted connection secrets, cron schedules,
 an audit log, and read-only SQL over the PostgreSQL protocol for BI tools (`--pg-bind`).
 
+### Distributed SQL
+
+One query can run across several machines. Start query workers, then give their addresses
+to `datakiln sql`:
+
+```sh
+export DATAKILN_CLUSTER_TOKEN='a-long-random-string'     # same on every machine
+datakiln query-worker --bind 0.0.0.0:7100                 # on each worker machine
+datakiln sql "SELECT k, count(*) FROM t GROUP BY k" -t t=/shared/t \
+  --workers http://w1:7100,http://w2:7100
+```
+
+The query is planned once, split into stages at shuffles, and the stages run as tasks on
+the workers, which stream Arrow data to each other (built on
+[datafusion-distributed](https://github.com/datafusion-contrib/datafusion-distributed)).
+Workers read the files themselves, so the paths must exist on every worker (shared
+filesystem or object storage). Workers refuse requests without the token; traffic is not
+encrypted, so keep them on a private network. Lakehouse tables and pipeline runs are not
+distributed yet: they run on one machine.
+
+### Container image and Kubernetes
+
+```sh
+docker build -t datakiln .
+docker run --rm -p 7070:7070 -v datakiln:/data -e DATAKILN_ADMIN_PASSWORD='choose-one' datakiln
+helm install dk deploy/helm/datakiln --set image.repository=datakiln --set image.tag=dev \
+  --set adminPassword='choose-one' --set workers.count=2 --set queryWorkers.replicas=3 \
+  --set queryWorkers.clusterToken='a-long-random-string'
+```
+
+The chart runs the server with optional run workers in the same pod (they share its data
+volume, as `datakiln worker` requires) and optional query workers as a StatefulSet with
+stable names. See [deploy/helm/datakiln/values.yaml](deploy/helm/datakiln/values.yaml).
+
 ## Performance
 
 Benchmarks live in [bench](bench/). Results are published with the hardware they ran on;
@@ -202,7 +236,9 @@ see [bench/RESULTS.md](bench/RESULTS.md).
 | [crates/kiln-spec](crates/kiln-spec) | Spec types, parameters, graph validation |
 | [crates/kiln-engine](crates/kiln-engine) | Compiler to DataFusion plans, steps, function library, staged sinks, connectors |
 | [crates/kiln-server](crates/kiln-server) | Server: REST API, metadata, run queue and workers, scheduler, auth, PostgreSQL endpoint |
+| [crates/kiln-dist](crates/kiln-dist) | Distributed SQL: query workers and the distributed session |
 | [studio](studio) | The Studio web app (React, TypeScript) |
+| [deploy/helm](deploy/helm) | Helm chart |
 | [crates/datakiln](crates/datakiln) | The `datakiln` command |
 | [examples](examples) | Example pipelines with data |
 | [bench](bench) | Benchmark scenarios |

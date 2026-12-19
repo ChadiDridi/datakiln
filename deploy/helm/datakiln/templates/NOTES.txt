@@ -1,0 +1,15 @@
+Datakiln is starting.
+
+  kubectl port-forward svc/{{ include "datakiln.fullname" . }} 7070:{{ .Values.service.port }}
+  open http://127.0.0.1:7070 and sign in as `admin` with the password from the secret
+  {{ include "datakiln.secretName" . }} (key admin-password).
+
+The API and Studio are plain HTTP: put TLS in front (an Ingress with a certificate) before
+exposing them.
+{{- if gt (int .Values.queryWorkers.replicas) 0 }}
+
+Query workers for distributed SQL:
+{{- range $i, $e := until (int .Values.queryWorkers.replicas) }}
+  http://{{ include "datakiln.fullname" $ }}-qw-{{ $i }}.{{ include "datakiln.fullname" $ }}-qw:7100
+{{- end }}
+{{- end }}

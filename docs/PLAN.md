@@ -146,7 +146,11 @@ when the server sends compiled pipelines to workers.
       stages and shuffles over gRPC, shared-token auth (tested: two worker processes,
       TPC-H q01, q03, q09, q18 at SF1 give the same results as one machine; wrong token
       refused). Lakehouse tables and pipeline runs are not distributed yet
-- [ ] Container image and Helm chart
+- [x] Container image (multi-stage, Studio embedded, non-root) and Helm chart: server with
+      run workers in the same pod, query workers as a StatefulSet (tested on a local kind
+      cluster: fresh install with no restarts, pipeline runs executed by the worker
+      containers, a distributed query across both query-worker pods matching the local
+      result)
 - [ ] Iceberg tables: blocked; `iceberg-datafusion` 0.11 targets DataFusion 54, Datakiln is on 55
 
 ## How to measure progress

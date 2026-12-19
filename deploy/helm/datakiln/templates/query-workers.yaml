@@ -1,0 +1,56 @@
+{{- if gt (int .Values.queryWorkers.replicas) 0 }}
+{{- $fullname := include "datakiln.fullname" . -}}
+# Stable names (<release>-datakiln-qw-N.<release>-datakiln-qw) so coordinators can list them.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-qw
+  labels: {{- include "datakiln.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  selector: { app.kubernetes.io/instance: {{ .Release.Name }}, app.kubernetes.io/component: query-worker }
+  ports:
+    - { name: grpc, port: 7100, targetPort: grpc }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $fullname }}-qw
+  labels: {{- include "datakiln.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ $fullname }}-qw
+  replicas: {{ .Values.queryWorkers.replicas }}
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels: { app.kubernetes.io/instance: {{ .Release.Name }}, app.kubernetes.io/component: query-worker }
+  template:
+    metadata:
+      labels:
+        {{- include "datakiln.labels" . | nindent 8 }}
+        app.kubernetes.io/component: query-worker
+    spec:
+      securityContext: {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: query-worker
+          image: {{ include "datakiln.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: [query-worker, --bind=0.0.0.0:7100]
+          env:
+            - name: DATAKILN_CLUSTER_TOKEN
+              valueFrom: { secretKeyRef: { name: {{ include "datakiln.clusterSecretName" . }}, key: cluster-token } }
+            {{- with .Values.server.env }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - { name: grpc, containerPort: 7100 }
+          readinessProbe:
+            tcpSocket: { port: grpc }
+            periodSeconds: 5
+          securityContext: {{- toYaml .Values.securityContext | nindent 12 }}
+          resources: {{- toYaml .Values.queryWorkers.resources | nindent 12 }}
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: tmp
+          emptyDir: {}
+{{- end }}

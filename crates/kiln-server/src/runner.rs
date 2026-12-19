@@ -426,7 +426,13 @@ mod tests {
             std::thread::spawn(move || {
                 start.wait();
                 let mut got = Vec::new();
-                while let Some(r) = claim(&st).unwrap() {
+                loop {
+                    // A busy database is retried, as the executor does.
+                    let r = match claim(&st) {
+                        Ok(Some(r)) => r,
+                        Ok(None) => break,
+                        Err(_) => continue,
+                    };
                     got.push(r.id);
                     // Executors do work between claims; without it one process can take
                     // every lock while the other waits in SQLite's busy handler.
