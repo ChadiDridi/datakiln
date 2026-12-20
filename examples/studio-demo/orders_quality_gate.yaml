@@ -1,0 +1,23 @@
+apiVersion: datakiln.io/v1
+kind: Pipeline
+metadata:
+  name: orders_quality_gate
+  description: Publish orders only if almost every row is valid.
+steps:
+  - id: raw
+    type: source.csv
+    config: { path: data/orders.csv, infer_types: false }
+  - id: typed
+    type: transform.cast
+    input: raw
+    config:
+      columns: { order_id: int64, order_date: { to: date, format: dd/MM/yyyy }, amount: "decimal(12,2)" }
+  - id: published
+    type: sink.parquet
+    input: typed
+    config: { path: published/orders }
+  - id: bad_rows
+    type: sink.csv
+    input: typed.reject
+    config: { path: published/rejects.csv, single_file: true }
+    expect: { max_rows: 0 }

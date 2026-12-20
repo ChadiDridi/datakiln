@@ -58,12 +58,16 @@ export function RunDetailPage({ id }: { id: number }) {
   if (!run) return <Spinner />;
 
   const sinks = run.report?.sinks ?? [];
-  // Show targets relative to their common directory (usually the data root).
-  const prefix = commonDir(sinks.map((s) => s.target));
+  const sources = run.report?.sources ?? [];
+  // Show file paths relative to their common directory (usually the data root).
+  const prefix = commonDir([
+    ...sinks.map((s) => s.target),
+    ...sources.filter((s) => s.dataset.kind === 'file').map((s) => s.dataset.name),
+  ]);
+  const rel = (p: string) => (prefix && p.startsWith(prefix) ? p.slice(prefix.length) : p);
   const params = run.params && Object.keys(run.params).length ? run.params : null;
   const rejected = sinks.filter((s) => s.rejects).reduce((a, s) => a + s.rows, 0);
   const dropped = (run.report?.dropped ?? []).reduce((a, d) => a + d.rows, 0);
-  const sources = run.report?.sources ?? [];
 
   return (
     <div className="page">
@@ -150,7 +154,7 @@ export function RunDetailPage({ id }: { id: number }) {
                       {s.rejects ? <span className="tag tag-warn">rejects</span> : null}
                     </td>
                     <td className="mono small target" title={s.target}>
-                      {prefix && s.target.startsWith(prefix) ? s.target.slice(prefix.length) : s.target}
+                      {rel(s.target)}
                     </td>
                     <td className="num">{fmtNum(s.rows)}</td>
                     <td className="num">{fmtDuration(s.millis)}</td>
@@ -191,7 +195,7 @@ export function RunDetailPage({ id }: { id: number }) {
                       <td className="mono small target" title={datasetId(s.dataset)}>
                         <span className={`tag tag-${s.dataset.kind}`}>{s.dataset.kind}</span>
                         {s.dataset.connection ? `${s.dataset.connection}/` : ''}
-                        {s.dataset.name}
+                        {s.dataset.kind === 'file' ? rel(s.dataset.name) : s.dataset.name}
                       </td>
                     </tr>
                   ))}
@@ -201,7 +205,7 @@ export function RunDetailPage({ id }: { id: number }) {
           ) : null}
           {(run.report?.dropped ?? []).filter((d) => d.rows > 0).map((d) => (
             <div key={d.step} className="pad small muted">
-              <Icon name="warning" size={13} /> Step <span className="mono">{d.step}</span> dropped {fmtNum(d.rows)} row(s)
+              <Icon name="warning" size={13} /> Step <span className="mono">{d.step}</span> dropped {fmtNum(d.rows)} {d.rows === 1 ? 'row' : 'rows'}
               (on_error: drop)
             </div>
           ))}

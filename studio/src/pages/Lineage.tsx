@@ -123,7 +123,7 @@ function DatasetChip({
       <span className="mono dataset-name">{short}</span>
       <span className="small muted">
         {edge.step}
-        {edge.rows !== null ? ` · ${fmtNum(edge.rows)} rows` : ''}
+        {edge.rows !== null ? ` · ${fmtNum(edge.rows)} ${edge.rows === 1 ? 'row' : 'rows'}` : ''}
         {readBy?.length ? ` · read by ${readBy.join(', ')}` : ''}
       </span>
     </button>

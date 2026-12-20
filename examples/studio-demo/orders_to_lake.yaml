@@ -1,0 +1,14 @@
+apiVersion: datakiln.io/v1
+kind: Pipeline
+metadata:
+  name: orders_to_lake
+  description: Merge the cleaned orders into the lakehouse table sales.orders.
+steps:
+  - id: cleaned
+    type: source.parquet
+    config: { path: out/orders }
+  - id: lake
+    type: sink.lakehouse
+    input: cleaned
+    config: { table: sales.orders, mode: merge, keys: [order_id] }
+    expect: { min_rows: 1 }

@@ -1,0 +1,25 @@
+apiVersion: datakiln.io/v1
+kind: Pipeline
+metadata:
+  name: revenue_by_region
+  description: Revenue per region and year from the lakehouse, as a table and a CSV report.
+steps:
+  - id: orders
+    type: source.lakehouse
+    config: { table: sales.orders }
+  - id: by_region
+    type: transform.aggregate
+    input: orders
+    config:
+      group_by: [region, order_year]
+      aggregates:
+        orders: count(*)
+        revenue: sum(amount)
+  - id: table
+    type: sink.lakehouse
+    input: by_region
+    config: { table: sales.revenue_by_region, mode: overwrite }
+  - id: report
+    type: sink.csv
+    input: by_region
+    config: { path: reports/revenue_by_region.csv, single_file: true }

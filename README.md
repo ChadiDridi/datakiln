@@ -9,10 +9,14 @@ The aim is a fast, open successor to Talend and Informatica for data integration
 covers the core of what teams buy Snowflake or Databricks for, on their own servers.
 
 > **Status: early development.** The engine, command line, server with workers, Studio,
-> Delta lakehouse, PostgreSQL (batch and CDC) and Kafka connectors work and are tested.
-> Distributed queries, container images and Iceberg are not built yet. The
+> Delta lakehouse, PostgreSQL (batch and CDC) and Kafka connectors, data quality checks,
+> lineage, distributed SQL queries, the container image and the Helm chart work and are
+> tested. Distributed pipeline runs, a shared metadata store for workers on several hosts,
+> single sign-on, a Talend/Informatica importer and Iceberg are not built yet. The
 > [plan](docs/PLAN.md) lists what exists, how it was tested and what is missing; the
 > [architecture](docs/architecture/README.md) describes the full design.
+
+![The Studio: a pipeline with a reject branch, validated, with a step's config and schema](docs/images/04-editor-validated.png)
 
 ## What works today
 
@@ -190,6 +194,18 @@ The server listens on `127.0.0.1:7070`: REST API ([docs/api.md](docs/api.md)), t
 SQL), users with roles and API tokens, encrypted connection secrets, cron schedules,
 an audit log, and read-only SQL over the PostgreSQL protocol for BI tools (`--pg-bind`).
 
+### Studio
+
+| | |
+|---|---|
+| ![Preview of rejected rows](docs/images/05-editor-preview.png) | ![Run detail with quality counts](docs/images/08-run-detail.png) |
+| Preview any port on real data, here the rows a cast step rejected | Each run: what it read and wrote, accepted, rejected and dropped rows |
+| ![Run stopped by a quality check](docs/images/09-run-failed.png) | ![Lineage](docs/images/13-lineage.png) |
+| A broken expectation stops the run before anything is committed | Which pipeline reads and writes which dataset |
+
+The [Studio guide](docs/studio.md) walks through every screen. To try it with demo data,
+see [examples/studio-demo](examples/studio-demo).
+
 ### Distributed SQL
 
 One query can run across several machines. Start query workers, then give their addresses
@@ -248,9 +264,9 @@ yet; what it adds is the platform around it (see above).
 | [studio](studio) | The Studio web app (React, TypeScript) |
 | [deploy/helm](deploy/helm) | Helm chart |
 | [crates/datakiln](crates/datakiln) | The `datakiln` command |
-| [examples](examples) | Example pipelines with data |
+| [examples](examples) | Example pipelines with data, and the Studio demo |
 | [bench](bench) | Benchmark scenarios |
-| [docs](docs) | Plan and architecture |
+| [docs](docs) | Plan, architecture, API reference and Studio guide |
 
 ## Contributing
 
