@@ -253,6 +253,12 @@ see [bench/RESULTS.md](bench/RESULTS.md). Measured on one laptop (Intel i7-1355U
 DuckDB is faster on one machine. Datakiln's engine is DataFusion with no tuning of its own
 yet; what it adds is the platform around it (see above).
 
+[How Datakiln compares](docs/comparison.md) sets these numbers next to published results
+for DuckDB, ClickHouse, Snowflake and Databricks (ClickBench, the 100 TB TPC-DS record) and
+explains why there are no speed figures for Informatica or Talend: their licence terms
+restrict publishing benchmarks. Datakiln itself has not yet run those public benchmarks or
+been tested beyond tens of millions of rows.
+
 ## Repository layout
 
 | Path | Content |

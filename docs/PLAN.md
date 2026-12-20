@@ -51,8 +51,9 @@ The core that everything else uses. Built in this repository so far:
       10 million rows verified in 1 GB; small budgets fail rather than spill further; hash
       joins not yet covered)
 - [x] CLI: `validate`, `run`, `preview`, `sql`, `steps`, `gen-orders`
-- [ ] Benchmark harness and first published results (scenario S1 in
-      [10-implementation](architecture/10-implementation.md))
+- [x] Benchmark harness and first published results (scenario S1 in
+      [10-implementation](architecture/10-implementation.md)), plus TPC-H SF10, both against
+      DuckDB on the same machine ([bench/RESULTS.md](../bench/RESULTS.md))
 - [x] Shared outputs computed once per run: an output read by several consumers is
       spilled once to Arrow IPC files in the run's scratch directory (tested with
       `random()` feeding two sinks). A streaming tee without the disk round trip is a later
@@ -151,6 +152,12 @@ when the server sends compiled pipelines to workers.
       cluster: fresh install with no restarts, pipeline runs executed by the worker
       containers, a distributed query across both query-worker pods matching the local
       result)
+- [x] [Comparison](comparison.md) with published results for DuckDB, ClickHouse,
+      Snowflake, Databricks (ClickBench, TPC-DS 100 TB) and the benchmark terms of
+      Informatica and Talend; sources checked, DataFusion shown as an engine proxy only.
+      Datakiln itself has not run ClickBench or TPC-DS
+- [x] [Studio guide](studio.md) with screenshots of every screen, taken from the container
+      image with a reproducible demo ([examples/studio-demo](../examples/studio-demo))
 - [ ] Iceberg tables: blocked; `iceberg-datafusion` 0.11 targets DataFusion 54, Datakiln is on 55
 
 ## How to measure progress
