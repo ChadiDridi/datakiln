@@ -27,7 +27,7 @@ One laptop (Intel i7-1355U, 10 cores, 32 GB, NVMe, Linux), shared with other wor
 | S1: 10 M-row CSV to typed Parquet, with rejects and an aggregate | 2.9 to 4.1 s | 2.0 to 2.1 s |
 | TPC-H SF10, 22 queries over Parquet, sum of medians | 28.5 s | 15.1 to 16.2 s |
 
-DuckDB is about 1.4 to 1.9 times faster on one machine. Distributed SQL (several query
+DuckDB is about 1.4 to 2 times faster on one machine. Distributed SQL (several query
 workers) gave the same results as one machine on TPC-H SF1 queries 1, 3, 9 and 18, run on
 one laptop; it has not been timed on a real cluster.
 
@@ -42,7 +42,7 @@ they are not ClickBench's own score (a geometric mean of ratios to the best syst
 Results files are from the repository at commit
 [`82dea34`](https://github.com/ClickHouse/ClickBench/tree/82dea34d).
 
-AWS c6a.4xlarge (16 vCPU, 32 GB, 500 GB gp2 disk, ClickBench's reference machine):
+AWS [c6a.4xlarge](https://aws.amazon.com/ec2/instance-types/c6a/) (16 vCPU, 32 GiB, 500 GB gp2 disk, ClickBench's reference machine):
 
 | System | Result file (date) | Hot | Cold | Load |
 |---|---|---|---|---|
@@ -51,7 +51,7 @@ AWS c6a.4xlarge (16 vCPU, 32 GB, 500 GB gp2 disk, ClickBench's reference machine
 | DuckDB, Parquet | [duckdb-parquet/…/20261212/c6a.4xlarge.json](https://github.com/ClickHouse/ClickBench/blob/82dea34d/duckdb-parquet/results/20261212/c6a.4xlarge.json) | 33.1 s | 123.3 s | none |
 | DataFusion, Parquet (engine proxy) | [datafusion/…/20261212/c6a.4xlarge.json](https://github.com/ClickHouse/ClickBench/blob/82dea34d/datafusion/results/20261212/c6a.4xlarge.json) | 44.9 s | 183.2 s | none |
 
-AWS c6a.metal (192 vCPU, 384 GB):
+AWS [c6a.metal](https://aws.amazon.com/ec2/instance-types/c6a/) (192 vCPU, 384 GiB):
 
 | System | Date | Hot | Cold |
 |---|---|---|---|
@@ -67,7 +67,7 @@ measurement above points the same way.
 ## 3. Managed warehouses: ClickBench
 
 The same 43 queries on Snowflake and Databricks SQL warehouses. These rows **cannot be
-compared with section 2**: the hardware behind a warehouse size is not published, the first
+compared with section 2**: the result files do not state the hardware behind a warehouse size, the first
 run is not a true cold start (ClickBench tags them `no-cold`), and Databricks times come
 from its query history API (server side), not from the client.
 
@@ -109,7 +109,8 @@ report date 2021-11-02):
 | Price/performance | $157.57 per kQphDS |
 | 3-year system cost | $5,190,345 |
 
-Snowflake disputed how this was presented, and Databricks answered; read both sides:
+Snowflake published a response disputing how this was presented (its page refused our
+automated fetch, so we know its content only through Databricks' reply); read all three:
 [Databricks' announcement](https://www.databricks.com/blog/2021/11/02/databricks-sets-official-data-warehousing-performance-record.html),
 [Snowflake's response](https://www.snowflake.com/en/blog/industry-benchmarks-and-competing-with-integrity/),
 [Databricks' reply](https://www.databricks.com/blog/2021/11/15/snowflake-claims-similar-price-performance-to-databricks-but-not-so-fast.html).
@@ -129,7 +130,8 @@ pipelines and lakehouse tables still run on one machine.
 
 We found **no published throughput figures** (rows per second, GB per hour) for Informatica
 PowerCenter, Informatica Cloud Data Integration or Talend, from the vendors or from
-independent tests we could check. Their licence terms restrict publishing benchmarks:
+independent tests we could check. The licence terms we found (dated 2018, 2019 and 2024)
+restrict publishing benchmarks:
 
 | Document | Text | Source |
 |---|---|---|
