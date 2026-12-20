@@ -153,8 +153,10 @@ impl AppState {
         })?;
         let mut all = kiln_spec::Connections::default();
         for (name, kind, url) in conns {
-            all.connections
-                .insert(name, kiln_spec::ConnectionSpec { kind, url, options: Default::default(), resolved: false, error: None });
+            all.connections.insert(
+                name,
+                kiln_spec::ConnectionSpec { kind, url, options: Default::default(), resolved: false, error: None },
+            );
         }
         Ok(all.with_secrets(|k| {
             secrets.iter().find(|(n, _, _)| n == k).and_then(|(n, nonce, ct)| self.vault.decrypt(n, nonce, ct))
