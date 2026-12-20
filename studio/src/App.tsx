@@ -11,6 +11,7 @@ import { RunDetailPage } from './pages/RunDetail';
 import { SchedulesPage } from './pages/Schedules';
 import { CatalogPage } from './pages/Catalog';
 import { SqlPage } from './pages/Sql';
+import { LineagePage } from './pages/Lineage';
 import { AdminPage } from './pages/Admin';
 
 export function App() {
@@ -64,6 +65,7 @@ const NAV = [
   { to: '/runs', label: 'Runs', icon: 'runs' },
   { to: '/schedules', label: 'Schedules', icon: 'schedules' },
   { to: '/catalog', label: 'Catalog', icon: 'catalog' },
+  { to: '/lineage', label: 'Lineage', icon: 'lineage' },
   { to: '/sql', label: 'SQL', icon: 'sql' },
 ];
 
@@ -88,6 +90,8 @@ function Shell({ path, search, user, logout }: { path: string; search: string; u
     page = <SchedulesPage />;
   } else if (path === '/catalog') {
     page = <CatalogPage search={search} />;
+  } else if (path === '/lineage') {
+    page = <LineagePage search={search} />;
   } else if (path === '/sql') {
     page = <SqlPage />;
   } else if (path === '/admin' || (m = match('/admin/:tab', path))) {

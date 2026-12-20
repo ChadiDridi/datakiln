@@ -52,6 +52,7 @@ const paths: Record<string, ReactNode> = {
       <path d="M9 12l2 2 4-4" />
     </>
   ),
+  lineage: <path d="M5 6h4v4H5zM15 14h4v4h-4zM15 4h4v4h-4zM9 8h3v8h3M12 6h3" />,
   plus: <path d="M12 5v14M5 12h14" />,
   play: <path d="M7 5v14l11-7z" />,
   save: (

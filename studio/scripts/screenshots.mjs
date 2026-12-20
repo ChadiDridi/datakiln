@@ -183,6 +183,11 @@ try {
   await sleep(500);
   await shot('catalog');
 
+  // Lineage
+  await go('/lineage', '.page-header');
+  await page.waitForSelector('.lineage .flow, .empty');
+  await shot('lineage');
+
   // SQL
   if (me.role !== 'viewer') {
     const cat = await api('/catalog');

@@ -808,6 +808,14 @@ fn check_connection_url(url: &str) -> ApiResult<()> {
     if url.contains("${env.") {
         return Err(ApiError::bad_request("`${env.}` is not allowed in server connections; use `${secret.NAME}`"));
     }
+    // Every `${secret.NAME}` must name a secret that can exist.
+    let mut rest = url;
+    while let Some(i) = rest.find("${secret.") {
+        let after = &rest[i + "${secret.".len()..];
+        let name = after.split('}').next().unwrap_or_default();
+        valid_name("secret", name)?;
+        rest = after;
+    }
     let placeholder = |s: &str| s.is_empty() || (s.starts_with("${secret.") && s.ends_with('}'));
     let parsed = url::Url::parse(url).map_err(|e| ApiError::bad_request(format!("invalid URL: {e}")))?;
     let password = parsed.password().map(|p| p.replace("%7B", "{").replace("%7D", "}").replace("%24", "$"));

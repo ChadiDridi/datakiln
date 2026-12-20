@@ -147,10 +147,27 @@ async fn secrets_are_write_only() {
         "postgres://etl:plain@127.0.0.1/crm",
         "postgres://etl@127.0.0.1/crm?password=plain",
         "postgres://etl:${env.HOME}@127.0.0.1/crm",
+        "postgres://etl:${secret.CRM_PW}@127.0.0.1/crm",
     ] {
         let (s, v) = t.admin("PUT", "/api/connections/bad", Some(json!({ "type": "postgres", "url": url }))).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{url}: {v}");
     }
+    // A connection whose secret is missing fails only the pipelines that use it.
+    let (s, _) = t
+        .admin(
+            "PUT",
+            "/api/connections/broken",
+            Some(json!({ "type": "postgres", "url": "postgres://etl:${secret.not_set}@127.0.0.1:1/x" })),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    std::fs::write(t.tmp.path().join("files/in.csv"), "id,amount\n1,1.00\n").unwrap();
+    let (_, v) = t.admin("POST", "/api/validate", Some(json!({ "yaml": PIPELINE }))).await;
+    assert_eq!(v["valid"], true, "{v}");
+    let uses_broken = "apiVersion: datakiln.io/v1\nkind: Pipeline\nmetadata: { name: b }\nsteps:\n  - { id: s, type: source.postgres, connection: broken, config: { table: t } }\n  - { id: o, type: sink.csv, input: s, config: { path: o } }\n";
+    let (_, v) = t.admin("POST", "/api/validate", Some(json!({ "yaml": uses_broken }))).await;
+    assert!(v.to_string().contains("secret `not_set` is not set"), "{v}");
+    t.admin("DELETE", "/api/connections/broken", None).await;
     for path in ["/api/connections", "/api/secrets", "/api/audit", "/api/runs", "/api/pipelines", "/api/me"] {
         let (_, v) = t.admin("GET", path, None).await;
         assert!(!v.to_string().contains(secret), "{path} leaks the secret");

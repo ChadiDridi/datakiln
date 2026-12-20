@@ -94,11 +94,44 @@ export interface PreviewResult {
   diagnostics?: Diagnostic[];
 }
 
+export interface Dataset {
+  kind: 'file' | 'lakehouse' | 'postgres' | 'kafka' | string;
+  connection?: string;
+  name: string;
+}
+
 export interface SinkReport {
   step: string;
   target: string;
+  dataset?: Dataset;
   rows: number;
+  /** Fed by a `reject` port: these rows are rejected rows. */
+  rejects?: boolean;
   millis: number;
+}
+
+export interface RunReport {
+  millis?: number;
+  run_id?: string;
+  sources?: { step: string; dataset: Dataset }[];
+  sinks?: SinkReport[];
+  dropped?: { step: string; rows: number }[];
+}
+
+export interface LineageEdge {
+  pipeline: string;
+  direction: 'in' | 'out';
+  step: string;
+  dataset: string;
+  rows: number | null;
+  run_id: number;
+  finished_at: string | null;
+}
+
+export interface Lineage {
+  pipelines: string[];
+  datasets: (Dataset & { id: string })[];
+  edges: LineageEdge[];
 }
 
 export interface Run {
@@ -114,7 +147,9 @@ export interface Run {
   finished_at: string | null;
   rows: number | null;
   error: string | null;
-  report: { millis?: number; run_id?: string; sinks?: SinkReport[] } | null;
+  report: RunReport | null;
+  claimed_by?: string | null;
+  cancel_requested?: boolean;
 }
 
 export interface LogLine {
@@ -328,6 +363,8 @@ export const api = {
   catalog: () => request<Catalog>('GET', '/catalog'),
   tableHistory: (table: string) => request<Commit[]>('GET', `/catalog/${enc(table)}/history`),
   sql: (query: string, limit?: number) => request<SqlResult>('POST', '/sql', { query, limit }),
+  lineage: (dataset?: string) =>
+    request<Lineage>('GET', `/lineage${dataset ? `?dataset=${enc(dataset)}` : ''}`),
 };
 
 const RANK: Record<Role, number> = { viewer: 0, editor: 1, admin: 2 };

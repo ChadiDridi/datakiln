@@ -37,8 +37,9 @@ export function RunDetailPage({ id }: { id: number }) {
 
   const cancel = async () => {
     try {
-      setRun(await api.cancelRun(id));
-      toast('info', `Run #${id} cancelled.`);
+      const r = await api.cancelRun(id);
+      setRun(r);
+      toast('info', r.status === 'running' ? `Stopping run #${id}: it stops before committing anything.` : `Run #${id} cancelled.`);
     } catch (e) {
       toast('error', errorText(e));
     }
@@ -60,6 +61,9 @@ export function RunDetailPage({ id }: { id: number }) {
   // Show targets relative to their common directory (usually the data root).
   const prefix = commonDir(sinks.map((s) => s.target));
   const params = run.params && Object.keys(run.params).length ? run.params : null;
+  const rejected = sinks.filter((s) => s.rejects).reduce((a, s) => a + s.rows, 0);
+  const dropped = (run.report?.dropped ?? []).reduce((a, d) => a + d.rows, 0);
+  const sources = run.report?.sources ?? [];
 
   return (
     <div className="page">
@@ -80,9 +84,9 @@ export function RunDetailPage({ id }: { id: number }) {
           </p>
         </div>
         <div className="page-actions">
-          {run.status === 'queued' && can(user, 'editor') ? (
-            <Button variant="danger" icon="x" onClick={cancel}>
-              Cancel run
+          {active && can(user, 'editor') ? (
+            <Button variant="danger" icon="x" onClick={cancel} disabled={run.cancel_requested}>
+              {run.status === 'running' ? (run.cancel_requested ? 'Stopping…' : 'Stop run') : 'Cancel run'}
             </Button>
           ) : null}
         </div>
@@ -94,6 +98,13 @@ export function RunDetailPage({ id }: { id: number }) {
         <Kpi label="Finished" value={fmtTime(run.finished_at)} />
         <Kpi label="Duration" value={fmtDuration(runDuration(run))} />
         <Kpi label="Rows written" value={fmtNum(run.rows)} />
+        {run.report ? (
+          <>
+            <Kpi label="Accepted" value={fmtNum(sinks.filter((s) => !s.rejects).reduce((a, s) => a + s.rows, 0))} />
+            <Kpi label="Rejected" value={fmtNum(rejected)} tone={rejected > 0 ? 'warn' : undefined} />
+            <Kpi label="Dropped" value={fmtNum(dropped)} tone={dropped > 0 ? 'warn' : undefined} />
+          </>
+        ) : null}
       </div>
 
       {run.error ? (
@@ -134,7 +145,10 @@ export function RunDetailPage({ id }: { id: number }) {
               <tbody>
                 {sinks.map((s) => (
                   <tr key={s.step}>
-                    <td className="mono strong">{s.step}</td>
+                    <td className="mono strong">
+                      {s.step}
+                      {s.rejects ? <span className="tag tag-warn">rejects</span> : null}
+                    </td>
                     <td className="mono small target" title={s.target}>
                       {prefix && s.target.startsWith(prefix) ? s.target.slice(prefix.length) : s.target}
                     </td>
@@ -164,6 +178,33 @@ export function RunDetailPage({ id }: { id: number }) {
           ) : (
             <div className="muted pad">Defaults from the pipeline spec.</div>
           )}
+          {sources.length ? (
+            <>
+              <div className="card-head card-head-sub">
+                <h2>Read</h2>
+              </div>
+              <table className="table">
+                <tbody>
+                  {sources.map((s) => (
+                    <tr key={s.step}>
+                      <td className="mono strong">{s.step}</td>
+                      <td className="mono small target" title={datasetId(s.dataset)}>
+                        <span className={`tag tag-${s.dataset.kind}`}>{s.dataset.kind}</span>
+                        {s.dataset.connection ? `${s.dataset.connection}/` : ''}
+                        {s.dataset.name}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </>
+          ) : null}
+          {(run.report?.dropped ?? []).filter((d) => d.rows > 0).map((d) => (
+            <div key={d.step} className="pad small muted">
+              <Icon name="warning" size={13} /> Step <span className="mono">{d.step}</span> dropped {fmtNum(d.rows)} row(s)
+              (on_error: drop)
+            </div>
+          ))}
           {run.report?.run_id ? (
             <div className="pad small muted">
               Engine run id <span className="mono">{run.report.run_id}</span>
@@ -199,9 +240,13 @@ export function RunDetailPage({ id }: { id: number }) {
   );
 }
 
-function Kpi({ label, value }: { label: string; value: string }) {
+function datasetId(d: { kind: string; connection?: string; name: string }) {
+  return d.connection ? `${d.kind}:${d.connection}/${d.name}` : `${d.kind}:${d.name}`;
+}
+
+function Kpi({ label, value, tone }: { label: string; value: string; tone?: 'warn' }) {
   return (
-    <div className="kpi">
+    <div className={`kpi ${tone ? `kpi-${tone}` : ''}`}>
       <div className="kpi-label">{label}</div>
       <div className="kpi-value">{value}</div>
     </div>

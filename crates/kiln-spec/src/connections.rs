@@ -32,6 +32,10 @@ pub struct ConnectionSpec {
     /// Set once secrets are substituted into `url` (by `Connections::with_secrets`).
     #[serde(skip)]
     pub resolved: bool,
+    /// Why the URL could not be prepared (for example a missing secret). Reported to steps
+    /// that use this connection only, so one broken connection does not stop the others.
+    #[serde(skip)]
+    pub error: Option<String>,
 }
 
 impl fmt::Debug for ConnectionSpec {
@@ -48,17 +52,24 @@ impl Connections {
 
     /// For servers: substitutes `${secret.NAME}` from a secret store and refuses `${env.}`,
     /// so people who can define connections cannot read the server's environment.
-    pub fn with_secrets(&self, lookup: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+    pub fn with_secrets(&self, lookup: impl Fn(&str) -> Option<String>) -> Self {
         let mut out = self.clone();
         for (name, c) in out.connections.iter_mut() {
-            if c.url.contains("${env.") {
-                return Err(format!("connection `{name}`: `${{env.}}` is not allowed here; use `${{secret.NAME}}`"));
+            let url = if c.url.contains("${env.") {
+                Err("`${env.}` is not allowed here; use `${secret.NAME}`".to_string())
+            } else {
+                substitute(&c.url, "${secret.", |k| lookup(k).ok_or_else(|| format!("secret `{k}` is not set")))
+            };
+            match url {
+                Ok(u) => c.url = u,
+                Err(e) => {
+                    c.url = String::new();
+                    c.error = Some(format!("connection `{name}`: {e}"));
+                }
             }
-            c.url = substitute(&c.url, "${secret.", |k| lookup(k).ok_or_else(|| format!("secret `{k}` is not set")))
-                .map_err(|e| format!("connection `{name}`: {e}"))?;
             c.resolved = true;
         }
-        Ok(out)
+        out
     }
 }
 
@@ -66,6 +77,9 @@ impl ConnectionSpec {
     /// The URL with `${env.NAME}` references replaced by environment values (or the URL
     /// prepared by `Connections::with_secrets`).
     pub fn resolved_url(&self) -> Result<String, String> {
+        if let Some(e) = &self.error {
+            return Err(e.clone());
+        }
         if self.resolved {
             return Ok(self.url.clone());
         }
@@ -110,11 +124,19 @@ mod tests {
         let c =
             Connections::from_yaml("connections:\n  a: { type: postgres, url: 'postgres://u:${secret.pw}@h/db' }\n")
                 .unwrap();
-        let r = c.with_secrets(|k| (k == "pw").then(|| "x${env.HOME}".to_string())).unwrap();
+        let r = c.with_secrets(|k| (k == "pw").then(|| "x${env.HOME}".to_string()));
         // Substituted once: a secret's own text is not expanded again.
         assert_eq!(r.connections["a"].resolved_url().unwrap(), "postgres://u:x${env.HOME}@h/db");
         let e =
             Connections::from_yaml("connections:\n  a: { type: postgres, url: 'postgres://${env.HOME}' }\n").unwrap();
-        assert!(e.with_secrets(|_| None).unwrap_err().contains("not allowed"));
+        assert!(e.with_secrets(|_| None).connections["a"].resolved_url().unwrap_err().contains("not allowed"));
+        // A missing secret fails only the connection that needs it.
+        let two = Connections::from_yaml(
+            "connections:\n  a: { type: postgres, url: 'postgres://u:${secret.pw}@h/db' }\n  b: { type: kafka, url: 'kafka://k:9092' }\n",
+        )
+        .unwrap()
+        .with_secrets(|_| None);
+        assert_eq!(two.connections["a"].resolved_url().unwrap_err(), "connection `a`: secret `pw` is not set");
+        assert_eq!(two.connections["b"].resolved_url().unwrap(), "kafka://k:9092");
     }
 }
