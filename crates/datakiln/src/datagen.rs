@@ -29,7 +29,8 @@ const CHANNELS: &[&str] = &["web", "store", "phone", "partner"];
 /// Orders: `order_id,customer_id,order_date,amount,country,status,channel`. Dates are
 /// `dd/MM/yyyy` text and amounts are text, as in many legacy exports. About `bad_ratio` of
 /// the rows carry an invalid date or amount; about 1% repeat an earlier order id (an update).
-pub fn orders(out: &Path, rows: u64, bad_ratio: f64, seed: u64) -> Result<()> {
+/// Ids run from `first_id`, so several files with disjoint ranges form one data set.
+pub fn orders(out: &Path, rows: u64, bad_ratio: f64, seed: u64, first_id: u64) -> Result<()> {
     if let Some(parent) = out.parent() {
         std::fs::create_dir_all(parent).ok();
     }
@@ -38,7 +39,7 @@ pub fn orders(out: &Path, rows: u64, bad_ratio: f64, seed: u64) -> Result<()> {
     let mut rng = Rng(seed.max(1));
     writeln!(w, "order_id,customer_id,order_date,amount,country,status,channel")?;
     for i in 1..=rows {
-        let id = if i > 100 && rng.chance(0.01) { 1 + rng.below(i - 1) } else { i };
+        let id = first_id - 1 + if i > 100 && rng.chance(0.01) { 1 + rng.below(i - 1) } else { i };
         let customer = 1 + rng.below(1_000_000);
         let (d, m, y) = (1 + rng.below(28), 1 + rng.below(12), 2022 + rng.below(4));
         let cents = rng.below(500_000) + 100;

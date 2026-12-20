@@ -1,0 +1,50 @@
+# Scale test: scenario S1 (../s1_orders.yaml) reading all-text Parquet instead of CSV.
+# Data: gen.py (orders with every column as text).
+apiVersion: datakiln.io/v1
+kind: Pipeline
+metadata:
+  name: bench_scale_etl
+params:
+  input: { type: string }
+  out_dir: { type: string }
+steps:
+  - id: raw
+    type: source.parquet
+    config: { path: "${input}" }
+  - id: typed
+    type: transform.cast
+    input: raw
+    config:
+      columns:
+        order_id: int64
+        customer_id: int64
+        order_date: { to: date, format: dd/MM/yyyy }
+        amount: decimal(12,2)
+  - id: clean
+    type: transform.derive
+    input: typed
+    config:
+      columns:
+        country: upper(trim(country))
+        order_month: date_trunc('month', order_date)
+  - id: orders
+    type: sink.parquet
+    input: clean
+    config: { path: "${out_dir}/orders" }
+  - id: monthly
+    type: transform.aggregate
+    input: clean
+    config:
+      group_by: [order_month, country]
+      aggregates:
+        orders: count(*)
+        revenue: sum(amount)
+        customers: approx_distinct(customer_id)
+  - id: monthly_table
+    type: sink.parquet
+    input: monthly
+    config: { path: "${out_dir}/monthly" }
+  - id: rejects
+    type: sink.parquet
+    input: typed.reject
+    config: { path: "${out_dir}/rejects" }

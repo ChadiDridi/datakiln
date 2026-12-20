@@ -44,6 +44,10 @@ enum Command {
         /// Print the run report as JSON.
         #[arg(long)]
         json: bool,
+        /// Recompute outputs read by several steps once per reader instead of computing them
+        /// once and spilling them to the scratch directory (less disk, more CPU).
+        #[arg(long)]
+        no_share: bool,
     },
     /// Show the first rows on a port (`step` or `step.port`; a sink shows its input).
     Preview {
@@ -144,6 +148,9 @@ enum Command {
         bad_ratio: f64,
         #[arg(long, default_value_t = 42)]
         seed: u64,
+        /// Id of the first order, to generate one data set in several files.
+        #[arg(long, default_value_t = 1)]
+        first_id: u64,
     },
 }
 
@@ -338,9 +345,9 @@ async fn real_main() -> Result<()> {
                 }
             }
         }
-        Command::Run { spec, params, warehouse, engine, json } => {
+        Command::Run { spec, params, warehouse, engine, json, no_share } => {
             let start = Instant::now();
-            let c = load(&spec, &params, &warehouse, &engine.options()?, true).await?;
+            let c = load(&spec, &params, &warehouse, &engine.options()?, !no_share).await?;
             let report = c.run().await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -441,9 +448,12 @@ async fn real_main() -> Result<()> {
                 println!("{t:<22} {d}");
             }
         }
-        Command::GenOrders { rows, out, bad_ratio, seed } => {
+        Command::GenOrders { rows, out, bad_ratio, seed, first_id } => {
+            if first_id == 0 {
+                bail!("--first-id starts at 1");
+            }
             let start = Instant::now();
-            datagen::orders(&out, rows, bad_ratio, seed)?;
+            datagen::orders(&out, rows, bad_ratio, seed, first_id)?;
             eprintln!("wrote {rows} rows to {} in {:.2}s", out.display(), start.elapsed().as_secs_f64());
         }
     }
